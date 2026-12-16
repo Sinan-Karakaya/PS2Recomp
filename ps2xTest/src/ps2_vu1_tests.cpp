@@ -3842,5 +3842,31 @@ void register_ps2_vu1_tests()
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
         });
+
+        tc.Run("MR32 only depends on the rotated source lanes", [](TestCase &t)
+        {
+            Vu1Fixture fx;
+            t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+
+            constexpr uint32_t kMr32Base = 0x8000033Du;
+            const uint32_t mr32Y = kMr32Base | (0x4u << 21) | (2u << 16) | (1u << 11); // vf2.y = vf1.z
+            const uint32_t mr32W = kMr32Base | (0x1u << 21) | (3u << 16) | (2u << 11); // vf3.w = vf2.x
+            writeVuInstructionPair(fx.code, 0u, mr32Y, kVuUpperNop);
+            writeVuInstructionPair(fx.code, 8u, mr32W, kVuUpperNop);
+            writeVuInstructionPair(fx.code, 16u, 0x8000033Cu, kVuUpperNop | (1u << 30)); // E-bit
+            writeVuInstructionPair(fx.code, 24u, 0x8000033Cu, kVuUpperNop);
+
+            VU1Interpreter vu1;
+            vu1.state().vf[1][2] = 42.0f;
+            vu1.state().vf[2][0] = 7.0f;
+            vu1.execute(fx.code, PS2_VU1_CODE_SIZE,
+                        fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem,
+                        0u, 0u, 0u, 32u);
+
+            t.Equals(vu1.state().cycles, static_cast<uint64_t>(5u),
+                     "MR32.w reading vf2.x must not stall on MR32.y writing vf2.y");
+            t.Equals(vu1.state().vf[2][1], 42.0f, "MR32.y should rotate vf1.z into vf2.y");
+            t.Equals(vu1.state().vf[3][3], 7.0f, "MR32.w should rotate vf2.x into vf3.w");
+        });
     });
 }

@@ -5,6 +5,8 @@
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
 
+extern void ps2FlushVu1AndGif(bool syncStopBits = true);
+
 namespace ps2_stubs
 {
     namespace
@@ -113,6 +115,7 @@ namespace ps2_stubs
             {
                 return;
             }
+            ps2FlushVu1AndGif();
 
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
@@ -745,6 +748,7 @@ namespace ps2_stubs
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
+        ps2FlushVu1AndGif();
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
 
@@ -766,6 +770,7 @@ namespace ps2_stubs
             setReturnS32(ctx, -1);
             return;
         }
+        ps2FlushVu1AndGif();
         applyGsDispEnv(runtime, env);
         setReturnS32(ctx, 0);
     }
@@ -779,6 +784,7 @@ namespace ps2_stubs
             setReturnS32(ctx, -1);
             return;
         }
+        ps2FlushVu1AndGif();
         applyGsRegPairs(runtime, pairs, 8u);
         setReturnS32(ctx, 0);
     }
@@ -1140,6 +1146,7 @@ namespace ps2_stubs
             return;
         }
 
+        ps2FlushVu1AndGif();
         applyGsDispEnv(runtime, db.disp[which]);
         static uint32_t s_swapDbuffLogCount = 0u;
         if (s_swapDbuffLogCount < 32u)
@@ -1160,6 +1167,7 @@ namespace ps2_stubs
             });
             ++s_swapDbuffLogCount;
         }
+        ps2FlushVu1AndGif();
         if (which == 0u)
         {
             applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw01), 8u);
@@ -1198,6 +1206,7 @@ namespace ps2_stubs
             return;
         }
 
+        ps2FlushVu1AndGif();
         applyGsDispEnv(runtime, db.disp[which]);
         if (which == 0u)
         {
@@ -1219,6 +1228,7 @@ namespace ps2_stubs
         if (mode == 0)
         {
             mem.processPendingTransfers();
+            ps2FlushVu1AndGif();
 
             uint32_t count = 0;
             constexpr uint32_t kTimeout = 0x1000000;

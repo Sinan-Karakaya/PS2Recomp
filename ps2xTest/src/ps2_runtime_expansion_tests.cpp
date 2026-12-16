@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+extern std::atomic<bool> g_ps2Vu1StageAsync;
+
 using namespace ps2recomp;
 using namespace ps2_syscalls;
 
@@ -1508,6 +1510,55 @@ void register_ps2_runtime_expansion_tests()
             uint32_t directCmd = 0u;
             std::memcpy(&directCmd, rdram.data() + kBaseAddr + 12u, sizeof(directCmd));
             t.Equals(directCmd, 0x50000001u, "sceVif1PkCloseDirectCode should store a 1-QW DIRECT length");
+        });
+
+        tc.Run("VIF1 data of another memory stays out of a runtime's VU1 stage", [](TestCase &t)
+        {
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kSrc = 0x00024000u;
+            constexpr uint32_t kQwc = 2u; // 32 bytes total transport
+
+            {
+                PS2Runtime runtime;
+                t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+                t.IsTrue(runtime.syncCoreSubsystems(), "runtime core subsystems should bind");
+                t.IsTrue(g_ps2Vu1StageAsync.load(std::memory_order_acquire), "runtime should start the VU1 stage");
+
+                PS2Memory mem;
+                t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+                uint8_t *rdram = mem.getRDRAM();
+                std::memset(rdram + kSrc, 0, kQwc * 16u);
+
+                // DIRECT 1 QW.
+                const uint32_t cmd = makeVifCmd(0x50u, 0u, 1u);
+                std::memcpy(rdram + kSrc, &cmd, sizeof(cmd));
+                for (uint32_t i = 0; i < 16u; ++i)
+                {
+                    rdram[kSrc + 4u + i] = static_cast<uint8_t>((0x11u + i) & 0xFFu);
+                }
+
+                std::vector<std::vector<uint8_t>> captured;
+                mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+                {
+                    captured.emplace_back(data, data + sizeBytes);
+                });
+
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x10u, kSrc), "write VIF1 MADR should succeed");
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x20u, kQwc), "write VIF1 QWC should succeed");
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x100u), "write VIF1 CHCR STR should succeed");
+
+                mem.processPendingTransfers();
+
+                t.Equals(captured.size(), static_cast<size_t>(1u), "VIF1 DIRECT on another memory should emit one GIF packet");
+                if (captured.size() == 1u)
+                {
+                    t.Equals(captured[0].size(), static_cast<size_t>(16u), "VIF1 DIRECT packet should be 1 QW");
+                }
+            }
+
+            t.IsTrue(!g_ps2Vu1StageAsync.load(std::memory_order_acquire),
+                     "destroying the runtime should stop its VU1 stage");
         });
     });
 }

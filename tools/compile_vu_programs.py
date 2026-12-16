@@ -387,7 +387,222 @@ def partition(routine, max_pairs):
     return chunks
 
 
-def emit_routine(routine, name, max_pairs):
+def is_fmac_upper(pair):
+    op = pair.upper & 0x3F
+    code = op if op < 0x3C else ((pair.upper & 3) | ((pair.upper >> 4) & 0x7C))
+    if (0x10 <= code <= 0x17) or code in (0x1D, 0x1F):
+        return False
+    if op < 0x3C:
+        return code not in (0x2B, 0x2F)
+    return code not in (0x2F, 0x30)
+
+
+def fmac_writes_flags(pair):
+    return is_fmac_upper(pair) and ((pair.upper >> 21) & 15) != 0
+
+
+def is_clip_upper(pair):
+    return (pair.upper & 0x3F) >= 0x3C and ((pair.upper & 3) | ((pair.upper >> 4) & 0x7C)) == 0x1F
+
+
+def is_mac_reader(pair):
+    return pair.op in (0x18, 0x1A, 0x1B)
+
+
+def is_status_op(pair):
+    return pair.op in (0x14, 0x15, 0x16, 0x17)
+
+
+def is_lower_flag_writer(pair):
+    return pair.op in (0x11, 0x15)
+
+
+def is_store_or_kick(pair):
+    if pair.immediate:
+        return False
+    op = pair.op
+    if op in (0x01, 0x05):
+        return True
+    if op == 0x40 and (pair.lower & 0x3F) >= 0x3C:
+        return lower_special(pair.lower) in (0x35, 0x37, 0x3F, 0x6C)
+    return False
+
+
+def compute_dead_flags(routines):
+    """Compute (has_status, entry_live_in) across all compiled routines.
+
+    Returns (status_set, block_dead_fmacs, block_flag_writes) keyed by id(routine).
+    If a routine (or a callee it reaches) touches Status, all FMAC flags stay live.
+    Otherwise backward liveness tracks the minimum pair distance to a MAC reader;
+    any FMAC at distance >= 4 pairs kills earlier MAC flag writes. The flags a program
+    leaves behind stay live, as they do where a routine is left: the next program starts
+    from the state the interpreter would have kept.
+    """
+    entry_has_status = {}
+    entry_live_in = {}
+    routine_list = list(routines.values())
+
+    for r in routine_list:
+        if any(is_status_op(r.pairs[i]) for i in r.footprint()):
+            entry_has_status[r.entry] = True
+
+    changed = True
+    while changed:
+        changed = False
+        for r in routine_list:
+            if not entry_has_status.get(r.entry, False):
+                for call_target in r.calls:
+                    if entry_has_status.get(call_target, False):
+                        entry_has_status[r.entry] = True
+                        changed = True
+                        break
+            if entry_has_status.get(r.entry, False):
+                if entry_live_in.get(r.entry) != 0:
+                    entry_live_in[r.entry] = 0
+                    changed = True
+                continue
+
+            block_in = {}
+            bchanged = True
+            while bchanged:
+                bchanged = False
+                for start, (body, term) in r.blocks.items():
+                    kind = term[0]
+                    if kind in ("fall", "goto", "cond"):
+                        ks = [block_in[s] for s in successors(term) if s in block_in]
+                        k = min(ks) if ks else None
+                    elif kind in ("leave", "end", "end-branch"):
+                        k = 0
+                    elif kind in ("call", "jump"):
+                        if term[2]:
+                            k = 0
+                        elif term[1] is None:
+                            k = 0
+                        else:
+                            k = entry_live_in.get(term[1])
+                    else:
+                        k = None
+
+                    for idx in reversed(body):
+                        p = r.pairs[idx]
+                        if fmac_writes_flags(p):
+                            if k is not None:
+                                k = None if k >= 3 else k + 1
+                        elif k is not None:
+                            k = min(k + 1, 3)
+                        if is_mac_reader(p):
+                            k = 0
+                    if k is not None and (start not in block_in or k < block_in[start]):
+                        block_in[start] = k
+                        bchanged = True
+            if r.entry in block_in:
+                k = block_in[r.entry]
+                old = entry_live_in.get(r.entry)
+                if old is None or k < old:
+                    entry_live_in[r.entry] = k
+                    changed = True
+
+    routine_dead = {}
+    routine_flag_writes = {}
+    for r in routine_list:
+        has_status = entry_has_status.get(r.entry, False)
+        if has_status:
+            routine_dead[id(r)] = {start: set() for start in r.blocks}
+            fw = {}
+            for start, (body, _) in r.blocks.items():
+                count = 0
+                for idx in body:
+                    p = r.pairs[idx]
+                    if is_clip_upper(p) or fmac_writes_flags(p):
+                        count += 1
+                    if is_lower_flag_writer(p):
+                        count += 1
+                fw[start] = count
+            routine_flag_writes[id(r)] = fw
+            continue
+
+        block_in = {}
+        bchanged = True
+        while bchanged:
+            bchanged = False
+            for start, (body, term) in r.blocks.items():
+                kind = term[0]
+                if kind in ("fall", "goto", "cond"):
+                    ks = [block_in[s] for s in successors(term) if s in block_in]
+                    k = min(ks) if ks else None
+                elif kind in ("leave", "end", "end-branch"):
+                    k = 0
+                elif kind in ("call", "jump"):
+                    if term[2]:
+                        k = 0
+                    elif term[1] is None:
+                        k = 0
+                    else:
+                        k = entry_live_in.get(term[1])
+                else:
+                    k = None
+                for idx in reversed(body):
+                    p = r.pairs[idx]
+                    if fmac_writes_flags(p):
+                        if k is not None:
+                            k = None if k >= 3 else k + 1
+                    elif k is not None:
+                        k = min(k + 1, 3)
+                    if is_mac_reader(p):
+                        k = 0
+                if k is not None and (start not in block_in or k < block_in[start]):
+                    block_in[start] = k
+                    bchanged = True
+
+        dead_map = {}
+        fw_map = {}
+        for start, (body, term) in r.blocks.items():
+            kind = term[0]
+            if kind in ("fall", "goto", "cond"):
+                ks = [block_in[s] for s in successors(term) if s in block_in]
+                k = min(ks) if ks else None
+            elif kind in ("leave", "end", "end-branch"):
+                k = 0
+            elif kind in ("call", "jump"):
+                if term[2]:
+                    k = 0
+                elif term[1] is None:
+                    k = 0
+                else:
+                    k = entry_live_in.get(term[1])
+            else:
+                k = None
+
+            dead_set = set()
+            count = 0
+            for idx in reversed(body):
+                p = r.pairs[idx]
+                if is_clip_upper(p):
+                    count += 1
+                if is_lower_flag_writer(p):
+                    count += 1
+                if fmac_writes_flags(p):
+                    if k is None:
+                        dead_set.add(idx)
+                    else:
+                        count += 1
+                        k = None if k >= 3 else k + 1
+                else:
+                    if is_fmac_upper(p) and k is None:
+                        dead_set.add(idx)
+                    if k is not None:
+                        k = min(k + 1, 3)
+                if is_mac_reader(p):
+                    k = 0
+            dead_map[start] = dead_set
+            fw_map[start] = count
+        routine_dead[id(r)] = dead_map
+        routine_flag_writes[id(r)] = fw_map
+
+    return routine_dead, routine_flag_writes
+
+
+def emit_routine(routine, name, max_pairs, dead_flags_map=None, flag_writes_map=None, block_sync_kick=False):
     pairs = routine.pairs
     # The entry block comes first; every other block is reached by goto.
     blocks = sorted(routine.blocks, key=lambda start: start != routine.entry)
@@ -427,22 +642,39 @@ def emit_routine(routine, name, max_pairs):
             tables.append(f"constexpr Block<{len(body)}> {table}{{{pc(start)}, {{{words}}}}};")
 
         def emit_pair(index, next_pc, checked=True):
-            call = f"p.pair<{table}, {index - start}>({next_pc})"
+            skip_flags = dead_flags_map is not None and index in dead_flags_map[start]
+            if dead_flags_map is not None or block_sync_kick:
+                sf = "true" if skip_flags else "false"
+                dk = "true" if block_sync_kick else "false"
+                call = f"p.pair<{table}, {index - start}, {sf}, {dk}>({next_pc})"
+            else:
+                call = f"p.pair<{table}, {index - start}>({next_pc})"
+            can_stale = checked and (not block_sync_kick or is_store_or_kick(pairs[index]))
             # A GIF callback that rewrote microcode sends the rest to the interpreter.
-            return f"    if (!{call}) return p.leaveStale();" if checked else f"    {call};"
+            return f"    if (!{call}) return p.leaveStale();" if can_stale else f"    {call};"
+
+        def emit_block_sync(next_pc):
+            if block_sync_kick and body:
+                lines.append(f"    if (!p.syncBlockKick({next_pc})) return p.leaveStale();")
 
         margin = sum(pairs[i].stall_bound() for i in body) + 1
         if start in targets:
             lines.append(f"b_{start:04x}:")
-        lines.append(f"    if (!p.fits<{margin}u, {len(body)}u>()) return p.leave({pc(start)});")
+        if flag_writes_map is not None:
+            fw = flag_writes_map[start]
+            lines.append(f"    if (!p.fits<{margin}u, {len(body)}u, {fw}u>()) return p.leave({pc(start)});")
+        else:
+            lines.append(f"    if (!p.fits<{margin}u, {len(body)}u>()) return p.leave({pc(start)});")
         kind = terminator[0]
         tail = [] if kind in ("fall", "leave") else body[-2:]
         for index in body[:len(body) - len(tail)]:
             lines.append(emit_pair(index, pc(index + 1)))
         if kind == "leave":
+            emit_block_sync(pc(terminator[1]))
             lines.append(f"    return p.leave({pc(terminator[1])});")
             return
         if kind == "fall":
+            emit_block_sync(pc(terminator[1]))
             lines.append(f"    {jump(start, terminator[1])}")
             return
 
@@ -469,10 +701,13 @@ def emit_routine(routine, name, max_pairs):
         if ending:
             lines.append(f"    return p.end({after});")
         elif kind in ("call", "jump"):
+            emit_block_sync(after)
             lines.append(f"    return p.exit({after});")
         elif kind == "goto":
+            emit_block_sync(after)
             lines.append(f"    {jump(start, terminator[1])}")
         else:
+            emit_block_sync(after)
             lines.append(f"    if (p.taken()) {jump(start, terminator[1])}")
             lines.append(f"    {jump(start, terminator[2])}")
 
@@ -513,6 +748,10 @@ def main():
     parser.add_argument("--shards", type=int, default=4)
     parser.add_argument("--max-routine-pairs", type=int, default=MAX_ROUTINE_PAIRS,
                         help="pairs compiled as one function; longer routines are cut into chunks")
+    parser.add_argument("--dead-flags", action="store_true",
+                        help="elide dead MAC/Status flag updates when no reachable instruction reads them")
+    parser.add_argument("--block-sync-kick", action="store_true",
+                        help="defer non-store/non-kick XGKICK syncs to block exits")
     parser.add_argument("profiles", type=Path, nargs="*")
     args = parser.parse_args()
     if args.shards < 1:
@@ -552,6 +791,9 @@ def main():
         lightest = load.index(min(load))
         assigned[name] = lightest
         load[lightest] += len(routine.footprint())
+    routine_dead, routine_flag_writes = (
+        compute_dead_flags(routines) if args.dead_flags else ({}, {})
+    )
     for (key, routine), name in zip(ordered, names):
         footprint = routine.footprint()
         externs.append(f"extern const uint16_t {name}_pairs[];\n")
@@ -564,7 +806,9 @@ def main():
                      + ", ".join(str(i) for i in footprint) + "};\n")
         shard.append(f"extern const uint64_t {name}_words[] = {{"
                      + ", ".join(f"0x{routine.pairs[i].word:016x}ull" for i in footprint) + "};\n")
-        shard.append("\n".join(emit_routine(routine, name, args.max_routine_pairs)) + "\n\n")
+        df = routine_dead.get(id(routine)) if args.dead_flags else None
+        fw = routine_flag_writes.get(id(routine)) if args.dead_flags else None
+        shard.append("\n".join(emit_routine(routine, name, args.max_routine_pairs, df, fw, args.block_sync_kick)) + "\n\n")
     externs.append("}\n")
     for shard in shards:
         shard.append("}\n")

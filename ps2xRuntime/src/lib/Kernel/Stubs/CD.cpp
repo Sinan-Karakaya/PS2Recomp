@@ -1,12 +1,30 @@
 #include "Common.h"
 #include "CD.h"
 #include "MPEG.h"
+#include "Helpers/CdDrive.h"
+#include "Syscalls/Helpers/State.h"
 #include "runtime/ee_scheduler.h"
 
 namespace ps2_stubs
 {
     namespace
     {
+        // sceCdSync parks its fiber on this external wait. It must differ from
+        // kMpegPictureWaitType (1), which uses the same external-wait table.
+        constexpr uint32_t kCdSyncWaitType = 2u;
+        // SCECdErABRT: the command was cut short by sceCdBreak.
+        constexpr int32_t kCdErrAbort = 0x01;
+
+        // Host file reader for asynchronous reads. Empty means readHostRangeInto.
+        CdHostReader g_cdHostReader;
+
+        // One drive for the whole runtime, like the one real drive.
+        CdDrive &cdDrive()
+        {
+            static CdDrive drive;
+            return drive;
+        }
+
         constexpr uint32_t kCdStreamBlocking = 1u;
         constexpr uint32_t kDvdSectorsPerSecondX1 = 675u;
         constexpr uint32_t kDvdSectorsPerSecondX4 = kDvdSectorsPerSecondX1 * 4u;
@@ -167,6 +185,117 @@ namespace ps2_stubs
             g_cdStreamingEndLbn = cdStreamingEndLbnForStart(lbn);
             resetCdStreamProduction(runtime);
         }
+
+        // Argument layouts for sceCdRead. The game's wrappers do not always use
+        // the standard a0/a1/a2 order, so the alternatives are tried in turn.
+        struct CdReadArgs
+        {
+            uint32_t lbn = 0;
+            uint32_t sectors = 0;
+            uint32_t buf = 0;
+            const char *tag = "";
+        };
+
+        // A resolved sceCdRead request. bytes == 0 means there is nothing to read.
+        struct CdReadPlan
+        {
+            CdReadArgs args;
+            CdReadSource source;
+            size_t bytes = 0;
+        };
+
+        size_t clampCdReadBytes(uint32_t sectors, uint32_t offset)
+        {
+            const uint64_t requested = static_cast<uint64_t>(sectors) * static_cast<uint64_t>(kCdSectorSize);
+            if (requested == 0)
+            {
+                return 0;
+            }
+
+            const uint64_t maxBytes = static_cast<uint64_t>(PS2_RAM_SIZE - offset);
+            const uint64_t clamped = std::min<uint64_t>(requested, maxBytes);
+            return static_cast<size_t>(clamped);
+        }
+
+        bool tryPlanCdRead(const CdReadArgs &args, CdReadPlan &out)
+        {
+            const uint32_t offset = args.buf & PS2_RAM_MASK;
+            out.args = args;
+            out.bytes = clampCdReadBytes(args.sectors, offset);
+            if (out.bytes == 0)
+            {
+                return true;
+            }
+            return planCdRead(args.lbn, args.sectors, out.source);
+        }
+
+        // Picks the argument layout and resolves its host source. Reads no file
+        // data, so it is safe to run on the EE thread before the drive is used.
+        bool planCdReadRequest(uint32_t a0, uint32_t a1, uint32_t a2, R5900Context *ctx, CdReadPlan &out)
+        {
+            const CdReadArgs primary{a0, a1, a2, "a0/a1/a2"};
+            if (tryPlanCdRead(primary, out))
+            {
+                return true;
+            }
+
+            // If the primary decode does not resolve to a known LBN, try safe alternatives.
+            if (isResolvableCdLbn(primary.lbn))
+            {
+                return false;
+            }
+
+            constexpr uint32_t kMaxReasonableSectors = PS2_RAM_SIZE / kCdSectorSize;
+            const std::array<CdReadArgs, 5> alternatives = {
+                CdReadArgs{a2, a1, a0, "a2/a1/a0"},
+                CdReadArgs{a0, a2, a1, "a0/a2/a1"},
+                CdReadArgs{a1, a0, a2, "a1/a0/a2"},
+                CdReadArgs{a1, a2, a0, "a1/a2/a0"},
+                CdReadArgs{a2, a0, a1, "a2/a0/a1"}};
+
+            for (const CdReadArgs &candidate : alternatives)
+            {
+                if (candidate.sectors > kMaxReasonableSectors)
+                {
+                    continue;
+                }
+                if (!isResolvableCdLbn(candidate.lbn))
+                {
+                    continue;
+                }
+
+                if (tryPlanCdRead(candidate, out))
+                {
+                    static uint32_t recoverLogCount = 0;
+                    if (recoverLogCount < 16)
+                    {
+                        RUNTIME_LOG("[sceCdRead] recovered with alternate args " << candidate.tag
+                                                                                 << " (pc=0x" << std::hex << ctx->pc
+                                                                                 << " ra=0x" << getRegU32(ctx, 31)
+                                                                                 << " a0=0x" << a0
+                                                                                 << " a1=0x" << a1
+                                                                                 << " a2=0x" << a2 << std::dec << ")" << std::endl);
+                        ++recoverLogCount;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void logUnresolvedCdRead(R5900Context *ctx, uint32_t a0, uint32_t a1, uint32_t a2)
+        {
+            static uint32_t unresolvedLogCount = 0;
+            if (unresolvedLogCount < 32)
+            {
+                std::cerr << "[sceCdRead] unresolved request pc=0x" << std::hex << ctx->pc
+                          << " ra=0x" << getRegU32(ctx, 31)
+                          << " a0=0x" << a0
+                          << " a1=0x" << a1
+                          << " a2=0x" << a2 << std::dec << std::endl;
+                ++unresolvedLogCount;
+            }
+        }
     }
 
     CdDebugSnapshot getCdDebugSnapshot()
@@ -210,122 +339,117 @@ namespace ps2_stubs
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
 
-        struct CdReadArgs
+        // Only a guest fiber can park, so only its requests run on the drive worker.
+        const bool async = runtime != nullptr && runtime->eeScheduler().currentThreadId() != 0;
+        if (async && cdDrive().busy())
         {
-            uint32_t lbn = 0;
-            uint32_t sectors = 0;
-            uint32_t buf = 0;
-            const char *tag = "";
-        };
-
-        auto clampReadBytes = [](uint32_t sectors, uint32_t offset) -> size_t
-        {
-            const uint64_t requested = static_cast<uint64_t>(sectors) * static_cast<uint64_t>(kCdSectorSize);
-            if (requested == 0)
-            {
-                return 0;
-            }
-
-            const uint64_t maxBytes = static_cast<uint64_t>(PS2_RAM_SIZE - offset);
-            const uint64_t clamped = std::min<uint64_t>(requested, maxBytes);
-            return static_cast<size_t>(clamped);
-        };
-
-        auto tryRead = [&](const CdReadArgs &args) -> bool
-        {
-            const uint32_t offset = args.buf & PS2_RAM_MASK;
-            const size_t bytes = clampReadBytes(args.sectors, offset);
-            if (bytes == 0)
-            {
-                return true;
-            }
-
-            return readCdSectors(args.lbn, args.sectors, rdram + offset, bytes);
-        };
-
-        CdReadArgs selected{a0, a1, a2, "a0/a1/a2"};
-        bool ok = tryRead(selected);
-
-        if (!ok)
-        {
-            // Some game-side wrappers use a nonstandard register layout.
-            // If primary decode does not resolve to a known LBN, try safe alternatives.
-            constexpr uint32_t kMaxReasonableSectors = PS2_RAM_SIZE / kCdSectorSize;
-            if (!isResolvableCdLbn(selected.lbn))
-            {
-                const std::array<CdReadArgs, 5> alternatives = {
-                    CdReadArgs{a2, a1, a0, "a2/a1/a0"},
-                    CdReadArgs{a0, a2, a1, "a0/a2/a1"},
-                    CdReadArgs{a1, a0, a2, "a1/a0/a2"},
-                    CdReadArgs{a1, a2, a0, "a1/a2/a0"},
-                    CdReadArgs{a2, a0, a1, "a2/a0/a1"}};
-
-                for (const CdReadArgs &candidate : alternatives)
-                {
-                    if (candidate.sectors > kMaxReasonableSectors)
-                    {
-                        continue;
-                    }
-                    if (!isResolvableCdLbn(candidate.lbn))
-                    {
-                        continue;
-                    }
-
-                    if (tryRead(candidate))
-                    {
-                        static uint32_t recoverLogCount = 0;
-                        if (recoverLogCount < 16)
-                        {
-                            RUNTIME_LOG("[sceCdRead] recovered with alternate args " << candidate.tag
-                                                                                     << " (pc=0x" << std::hex << ctx->pc
-                                                                                     << " ra=0x" << getRegU32(ctx, 31)
-                                                                                     << " a0=0x" << a0
-                                                                                     << " a1=0x" << a1
-                                                                                     << " a2=0x" << a2 << std::dec << ")" << std::endl);
-                            ++recoverLogCount;
-                        }
-                        selected = candidate;
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!ok)
-            {
-                const uint32_t offset = a2 & PS2_RAM_MASK;
-                const size_t bytes = clampReadBytes(a1, offset);
-                if (bytes > 0)
-                {
-                    std::memset(rdram + offset, 0, bytes);
-                }
-
-                static uint32_t unresolvedLogCount = 0;
-                if (unresolvedLogCount < 32)
-                {
-                    std::cerr << "[sceCdRead] unresolved request pc=0x" << std::hex << ctx->pc
-                              << " ra=0x" << getRegU32(ctx, 31)
-                              << " a0=0x" << a0
-                              << " a1=0x" << a1
-                              << " a2=0x" << a2 << std::dec << std::endl;
-                    ++unresolvedLogCount;
-                }
-            }
-        }
-
-        if (ok)
-        {
-            g_cdStreamingLbn = selected.lbn + selected.sectors;
-            setReturnS32(ctx, 1); // command accepted/success
+            // A busy drive refuses the command with no side effects; the game retries.
+            setReturnS32(ctx, 0);
             return;
         }
 
-        setReturnS32(ctx, 0);
+        CdReadPlan plan;
+        if (!planCdReadRequest(a0, a1, a2, ctx, plan))
+        {
+            const uint32_t offset = a2 & PS2_RAM_MASK;
+            const size_t bytes = clampCdReadBytes(a1, offset);
+            if (bytes > 0)
+            {
+                std::memset(rdram + offset, 0, bytes);
+            }
+            logUnresolvedCdRead(ctx, a0, a1, a2);
+            setReturnS32(ctx, 0);
+            return;
+        }
+
+        const uint32_t offset = plan.args.buf & PS2_RAM_MASK;
+        if (plan.bytes > 0 && async)
+        {
+            EeScheduler *sched = &runtime->eeScheduler();
+            // The worker must not read the global reader, so the caller's copy goes in the lambda.
+            const CdHostReader reader = g_cdHostReader;
+            const CdReadSource source = plan.source;
+            const size_t bytes = plan.bytes;
+
+            // Runs on the worker. It only writes the buffer it is given.
+            CdDrive::Read read = [source, reader](uint8_t *dst, size_t byteCount) -> int32_t
+            {
+                return reader ? reader(source.path, source.offsetBytes, dst, byteCount)
+                              : readHostRangeInto(source.path, source.offsetBytes, dst, byteCount);
+            };
+            CdDrive::Post post = [sched](std::function<void()> task)
+            {
+                sched->postHostCompletion(std::move(task));
+            };
+            // Runs on the EE thread, from the host completion queue.
+            CdDrive::Done done = [sched, rdram, offset, bytes](int32_t error, const uint8_t *data, size_t, bool aborted)
+            {
+                if (aborted)
+                {
+                    g_lastCdError = kCdErrAbort;
+                }
+                else if (error == 0)
+                {
+                    std::memcpy(rdram + offset, data, bytes);
+                    g_lastCdError = 0;
+                }
+                else
+                {
+                    std::memset(rdram + offset, 0, bytes);
+                    g_lastCdError = -1;
+                }
+                // complete() has already freed the drive, and the serial is still this command's.
+                sched->completeExternalWait(kCdSyncWaitType, cdDrive().serial(), KE_OK);
+            };
+
+            if (!cdDrive().start(bytes, read, post, done))
+            {
+                setReturnS32(ctx, 0);
+                return;
+            }
+        }
+        else if (plan.bytes > 0)
+        {
+            if (!readHostRange(plan.source.path, plan.source.offsetBytes, rdram + offset, plan.bytes))
+            {
+                std::memset(rdram + offset, 0, plan.bytes);
+                logUnresolvedCdRead(ctx, a0, a1, a2);
+                setReturnS32(ctx, 0);
+                return;
+            }
+        }
+
+        g_cdStreamingLbn = plan.args.lbn + plan.args.sectors;
+        setReturnS32(ctx, 1); // command accepted/success
     }
 
     void sceCdSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        setReturnS32(ctx, 0); // 0 = completed/not busy
+        const uint32_t mode = getRegU32(ctx, 4);
+        CdDrive &drive = cdDrive();
+        if (!drive.busy())
+        {
+            setReturnS32(ctx, 0); // 0 = completed/not busy
+            return;
+        }
+
+        // Poll modes (bit 0 set) report busy without waiting.
+        if ((mode & 1u) != 0u)
+        {
+            setReturnS32(ctx, 1);
+            return;
+        }
+
+        if (runtime == nullptr || runtime->eeScheduler().currentThreadId() == 0)
+        {
+            // No guest fiber to park. Blocking here would stall every fiber.
+            setReturnS32(ctx, 1);
+            return;
+        }
+
+        // No completion: a completion would re-run this syscall on wake.
+        // The wake already sets v0 to KE_OK.
+        runtime->eeScheduler().waitExternal(EeWaitReason::External, kCdSyncWaitType, drive.serial());
     }
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -350,6 +474,10 @@ namespace ps2_stubs
 
     void sceCdBreak(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (cdDrive().busy())
+        {
+            cdDrive().abort();
+        }
         setReturnS32(ctx, 1);
     }
 
@@ -985,5 +1113,15 @@ namespace ps2_stubs
             *status = 0;
         }
         setReturnS32(ctx, 1);
+    }
+
+    void cdDriveQuiesce()
+    {
+        cdDrive().quiesce();
+    }
+
+    void setCdHostReaderForTests(CdHostReader reader)
+    {
+        g_cdHostReader = std::move(reader);
     }
 }

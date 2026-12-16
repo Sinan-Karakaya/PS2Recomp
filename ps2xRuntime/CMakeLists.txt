@@ -470,6 +470,7 @@ set(PS2X_VU_PROGRAM_PROFILES "" CACHE STRING "Local VU1 program profile director
 set(PS2X_VU_PROGRAM_SHARDS "8" CACHE STRING "Number of compilation units for compiled VU1 routines")
 set(PS2X_VU_PROGRAM_MAX_PAIRS "256" CACHE STRING
     "Pairs of a compiled VU1 routine built as one function; longer routines are split, as optimizers slow down sharply on long functions")
+option(PS2X_VU_FAST_MODE "Enable dead FMAC flag elimination and block-end XGKICK sync for compiled VU1 routines" ON)
 if(PS2X_VU_PROGRAM_PROFILES)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     if(NOT PS2X_VU_PROGRAM_SHARDS MATCHES "^[1-9][0-9]*$")
@@ -489,11 +490,16 @@ if(PS2X_VU_PROGRAM_PROFILES)
     foreach(PROFILE ${PS2X_VU_PROGRAM_PROFILES})
         list(APPEND PS2X_VU_PROGRAM_LISTS "${PROFILE}/entries.txt")
     endforeach()
+    set(PS2X_VU_PROGRAM_EXTRA_ARGS)
+    if(PS2X_VU_FAST_MODE)
+        list(APPEND PS2X_VU_PROGRAM_EXTRA_ARGS --dead-flags --block-sync-kick)
+    endif()
     add_custom_command(
         OUTPUT "${PS2X_VU_PROGRAM_INCLUDE}" "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py"
                 --output "${PS2X_VU_PROGRAM_INCLUDE}" --shards ${PS2X_VU_PROGRAM_SHARDS}
                 --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS}
+                ${PS2X_VU_PROGRAM_EXTRA_ARGS}
                 ${PS2X_VU_PROGRAM_PROFILES}
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}
         VERBATIM)
@@ -503,12 +509,29 @@ if(PS2X_VU_PROGRAM_PROFILES)
     target_sources(ps2_runtime PRIVATE ${PS2X_VU_PROGRAM_SOURCES})
     set_source_files_properties(src/lib/vu/ps2_vu1_program.cpp PROPERTIES COMPILE_DEFINITIONS
         "PS2X_VU_PROGRAM_INCLUDE=\"${PS2X_VU_PROGRAM_INCLUDE}\";PS2X_VU_PROGRAM_EXTERN_INCLUDE=\"${PS2X_VU_PROGRAM_EXTERN_INCLUDE}\"")
+    if(PS2X_VU_FAST_MODE)
+        set_property(SOURCE src/lib/vu/ps2_vu1_program.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS PS2X_VU_BLOCK_SYNC_KICK=1)
+    endif()
     set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION ON
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES COMPILE_OPTIONS "-g0")
     endif()
+endif()
+
+# The VU engines and the compiled VU1 routines reproduce the arithmetic of the
+# hardware bit for bit. /fp:fast, which Release builds use for the rest of the
+# runtime, drops signed zeros from MAX/MINI and lets /arch:AVX2 fuse MADD into a
+# single rounding, so these sources keep the exact IEEE results.
+if(MSVC)
+    set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ps2_runtime.dir/Unity/unity_vu1_cxx.cxx"
+        src/lib/vu/ps2_vu1_program.cpp
+        ${PS2X_VU_PROGRAM_SOURCES}
+        ${PS2X_VU_AOT_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 
 if(PS2X_ENABLE_RUNTIME_LOGS)

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,9 @@
 // How many times the executor re-entered guest code. The EE clock advances
 // kGuestDispatchCycles per dispatch, so this is what paces the emulated frame.
 std::atomic<uint64_t> g_eeGuestDispatchCount{0};
+// Only the EE scheduler thread touches this; see the batching note in the
+// dispatch loop.
+static uint32_t s_dispatchBatch = 0u;
 // Thrown EeDispatcherTransfers. Against g_eeGuestDispatchCount this says
 // whether the executor is re-entering guest code because a transfer asked it
 // to, or because the call chain has to be rebuilt after one.
@@ -35,6 +39,9 @@ std::atomic<uint64_t> g_eeRunLoopIterations{0};
 std::atomic<uint64_t> g_eeRunLoopResumeCount{0};
 std::atomic<uint64_t> g_eeProcessPendingEventsCount{0};
 std::atomic<uint64_t> g_eeEnterGuestCount{0};
+extern std::atomic<int32_t> g_ps2CuedEeTimerCount;
+extern std::atomic<bool> g_gsFrontendTiming;
+std::atomic<uint64_t> g_eeWaitEventNanos{0};
 
 namespace
 {
@@ -146,10 +153,111 @@ namespace
         } while (candidate != first);
         return 0;
     }
+
+    constexpr uint32_t kInvocationStackSize = 0x4000u;
+
+    bool isStackTopReferenced(const GuestThread &owner, uint32_t top)
+    {
+        const uint32_t allocTop = top + 0x10u;
+        const uint32_t allocBase = allocTop >= kInvocationStackSize ? (allocTop - kInvocationStackSize) : 0u;
+        for (const GuestInvocation &inv : owner.invocations)
+        {
+            const uint32_t sp = getRegU32(&inv.context, 29);
+            if (sp >= allocBase && sp < allocTop)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void releaseUnusedInvocationStacks(std::unordered_map<uint64_t, uint32_t> &stackTops,
+                                       std::vector<uint32_t> &freeStacks,
+                                       int threadId,
+                                       const GuestThread *owner)
+    {
+        const uint64_t prefix = static_cast<uint64_t>(static_cast<uint32_t>(threadId)) << 32u;
+        const size_t liveDepth = owner ? owner->invocations.size() : 0u;
+        for (auto it = stackTops.begin(); it != stackTops.end();)
+        {
+            if ((it->first & 0xFFFFFFFF00000000ull) == prefix)
+            {
+                const size_t depth = static_cast<size_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFull));
+                if (depth >= liveDepth && (!owner || !isStackTopReferenced(*owner, it->second)))
+                {
+                    freeStacks.push_back(it->second);
+                    it = stackTops.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
+
+    uint32_t tryAcquireInvocationStackTop(std::unordered_map<uint64_t, uint32_t> &stackTops,
+                                          std::vector<uint32_t> &freeStacks,
+                                          const std::unordered_map<int, GuestThread> &threads,
+                                          PS2Runtime &runtime,
+                                          const GuestThread &owner)
+    {
+        const size_t depth = owner.invocations.size();
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(owner.id)) << 32u) |
+                             static_cast<uint32_t>(depth);
+        const auto existing = stackTops.find(key);
+        if (existing != stackTops.end())
+        {
+            return existing->second;
+        }
+        uint32_t top = 0u;
+        if (!freeStacks.empty())
+        {
+            top = freeStacks.back();
+            freeStacks.pop_back();
+        }
+        else
+        {
+            top = runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
+        }
+        if (top == 0u)
+        {
+            for (auto it = stackTops.begin(); it != stackTops.end();)
+            {
+                if (it->first == key)
+                {
+                    ++it;
+                    continue;
+                }
+                const int entryTid = static_cast<int>(static_cast<uint32_t>(it->first >> 32u));
+                const size_t entryDepth = static_cast<size_t>(static_cast<uint32_t>(it->first & 0xFFFFFFFFull));
+                const auto ownerIt = threads.find(entryTid);
+                if (ownerIt == threads.end() ||
+                    (entryDepth >= ownerIt->second.invocations.size() &&
+                     !isStackTopReferenced(ownerIt->second, it->second)))
+                {
+                    freeStacks.push_back(it->second);
+                    it = stackTops.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+            if (!freeStacks.empty())
+            {
+                top = freeStacks.back();
+                freeStacks.pop_back();
+            }
+        }
+        if (top != 0u)
+        {
+            stackTops.emplace(key, top);
+        }
+        return top;
+    }
 }
 
 EeScheduler::EeScheduler(PS2Runtime &runtime)
-    : m_runtime(runtime)
+    : m_runtime(runtime),
+      m_cycleScale(g_eeCycleScale),
+      m_dispatchHistogramEnabled(g_eeDispatchHistogramInterval != 0u)
 {
 }
 
@@ -209,6 +317,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
+        m_hostTasks.clear();
         m_pendingEventCount.store(0u, std::memory_order_release);
         m_deadlines.clear();
         m_pendingInvocations.clear();
@@ -216,6 +325,15 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    m_pendingPresentTick = 0;
+    m_vblankStartNeedsGuestTurn = false;
+    m_vblankPhaseNudgeNanos.store(0, std::memory_order_release);
+    m_lastPresentTickHostNanos.store(0, std::memory_order_release);
+    {
+        std::lock_guard presentLock(m_presentMutex);
+        m_presentTick.store(0u, std::memory_order_release);
+    }
+    m_presentCv.notify_all();
     g_vblankPacingTrace = {};
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
@@ -252,7 +370,11 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
-        g_eeRunLoopIterations.fetch_add(1u, std::memory_order_relaxed);
+        static thread_local uint32_t s_runLoopBatch = 0u;
+        if ((++s_runLoopBatch & 63u) == 0u)
+        {
+            g_eeRunLoopIterations.fetch_add(64u, std::memory_order_relaxed);
+        }
         // Service events and preemption once between guest turns.
         processPendingEvents();
         if (m_stopRequested.load(std::memory_order_acquire))
@@ -265,10 +387,25 @@ void EeScheduler::run()
             GuestThread *next = selectReady();
             if (!next && m_pendingInvocations.empty())
             {
+                m_vblankStartNeedsGuestTurn = false;
+                flushPendingPresentTick();
                 // About to sleep: nothing after this would service a pending
                 // snapshot request until the guest runs again.
                 publishSnapshotNow();
-                waitForEvent();
+                if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+                {
+                    const auto waitStart = std::chrono::steady_clock::now();
+                    waitForEvent();
+                    g_eeWaitEventNanos.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - waitStart)
+                                                  .count()),
+                        std::memory_order_relaxed);
+                }
+                else
+                {
+                    waitForEvent();
+                }
                 continue;
             }
             if (next)
@@ -304,6 +441,7 @@ void EeScheduler::run()
         // middle of a function the fiber is already executing.
         if (running->inGuestCall)
         {
+            const bool wasNormalGuestTurn = running->invocations.empty();
             g_eeRunLoopResumeCount.fetch_add(1u, std::memory_order_relaxed);
             enterGuest(*running);
             if (m_fiberException)
@@ -311,8 +449,17 @@ void EeScheduler::run()
                 std::exception_ptr escaped;
                 std::swap(escaped, m_fiberException);
                 m_running.store(false, std::memory_order_release);
+                {
+                    std::lock_guard presentLock(m_presentMutex);
+                }
+                m_presentCv.notify_all();
                 publishSnapshotNow();
                 std::rethrow_exception(escaped);
+            }
+            if (wasNormalGuestTurn)
+            {
+                m_vblankStartNeedsGuestTurn = false;
+                flushPendingPresentTick();
             }
             continue;
         }
@@ -357,6 +504,7 @@ void EeScheduler::run()
         {
             if (!running->invocations.empty())
             {
+                const int runningId = running->id;
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
                 if (completed.onComplete)
@@ -369,6 +517,7 @@ void EeScheduler::run()
                     {
                     }
                 }
+                releaseUnusedInvocationStacks(m_invocationStackTops, m_freeInvocationStacks, runningId, thread(runningId));
                 continue;
             }
             makeDormant(*running);
@@ -383,17 +532,31 @@ void EeScheduler::run()
         if (!m_pendingInvocations.empty() &&
             running->invocations.size() < kMaxInvocationDepth)
         {
-            GuestInvocation invocation = std::move(m_pendingInvocations.front());
-            m_pendingInvocations.pop_front();
-            if (getRegU32(&invocation.context, 29) == 0u)
+            uint32_t stackTop = getRegU32(&m_pendingInvocations.front().context, 29);
+            if (stackTop == 0u)
             {
-                SET_GPR_U32(&invocation.context, 29, invocationStackTop());
+                stackTop = tryAcquireInvocationStackTop(m_invocationStackTops,
+                                                        m_freeInvocationStacks,
+                                                        m_threads,
+                                                        m_runtime,
+                                                        *running);
+                if (stackTop == 0u && running->invocations.empty())
+                {
+                    stackTop = invocationStackTop();
+                }
             }
-            running->invocations.push_back(std::move(invocation));
-            continue;
+            if (stackTop != 0u)
+            {
+                GuestInvocation invocation = std::move(m_pendingInvocations.front());
+                m_pendingInvocations.pop_front();
+                SET_GPR_U32(&invocation.context, 29, stackTop);
+                running->invocations.push_back(std::move(invocation));
+                continue;
+            }
         }
 
-        if (!m_runtime.hasFunction(context.pc))
+        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunctionOrNull(context.pc);
+        if (function == nullptr)
         {
             if (!running->invocations.empty())
             {
@@ -412,9 +575,14 @@ void EeScheduler::run()
             }
             continue;
         }
-        PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
 
-        g_eeGuestDispatchCount.fetch_add(1u, std::memory_order_relaxed);
+        // Single-writer hot path: do not issue a locked read-modify-write per
+        // guest call. Batches of 64 are invisible to the only reader, the
+        // periodic [gfx] statistics line.
+        if ((++s_dispatchBatch & 63u) == 0u)
+        {
+            g_eeGuestDispatchCount.fetch_add(64u, std::memory_order_relaxed);
+        }
         // DQ8_EE_DISPATCH_HISTOGRAM=N reports the guest addresses the executor
         // re-enters most often, every N dispatches. A spinning guest loop shows
         // up here as one address with a huge count.
@@ -445,6 +613,7 @@ void EeScheduler::run()
             continue;
         }
 
+        const bool wasNormalGuestTurn = running->invocations.empty();
         m_pendingFunction = function;
         m_pendingContext = &context;
         m_pendingInsideInterrupt =
@@ -456,13 +625,26 @@ void EeScheduler::run()
             std::exception_ptr escaped;
             std::swap(escaped, m_fiberException);
             m_running.store(false, std::memory_order_release);
+            {
+                std::lock_guard presentLock(m_presentMutex);
+            }
+            m_presentCv.notify_all();
             publishSnapshotNow();
             std::rethrow_exception(escaped);
+        }
+        if (wasNormalGuestTurn)
+        {
+            m_vblankStartNeedsGuestTurn = false;
+            flushPendingPresentTick();
         }
     }
 
     m_guestExecuting.store(false, std::memory_order_release);
     m_running.store(false, std::memory_order_release);
+    {
+        std::lock_guard presentLock(m_presentMutex);
+    }
+    m_presentCv.notify_all();
     copyMainContextToRuntime();
     publishSnapshot();
 }
@@ -472,6 +654,10 @@ void EeScheduler::requestStop()
     m_stopRequested.store(true, std::memory_order_release);
     m_checkpointPending.store(true, std::memory_order_release);
     m_eventCv.notify_all();
+    {
+        std::lock_guard presentLock(m_presentMutex);
+    }
+    m_presentCv.notify_all();
 }
 
 namespace
@@ -639,17 +825,43 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
+void EeScheduler::postHostCompletion(std::function<void()> task)
+{
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_hostTasks.push_back(std::move(task));
+        m_events.push_back(EeEvent{EeEventType::HostTask, 0, 0});
+        m_pendingEventCount.fetch_add(1u, std::memory_order_release);
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
+    m_eventCv.notify_one();
+}
+
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
-    accountCycles(cycles);
+    return checkpointDueFast(cycles);
+}
 
-    if (m_checkpointPending.load(std::memory_order_acquire) ||
-        m_stopRequested.load(std::memory_order_acquire))
+bool EeScheduler::checkpointDueSlow(uint64_t timerElapsed) noexcept
+{
+    if (timerElapsed != 0u)
     {
+        const uint32_t irqs = m_runtime.memory().advanceEeTimers(timerElapsed);
+        if (irqs != 0u)
+        {
+            m_pendingEeTimerInterrupts |= irqs;
+            m_checkpointPending.store(true, std::memory_order_release);
+        }
+    }
+
+    if (m_checkpointPending.load(std::memory_order_relaxed) |
+        m_stopRequested.load(std::memory_order_relaxed))
+    {
+        std::atomic_thread_fence(std::memory_order_acquire);
         return true;
     }
 
-    const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -683,10 +895,14 @@ void EeScheduler::accountCycles(uint32_t cycles) noexcept
     // deadline, so this can never run the game faster than real time.
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles) * g_eeCycleScale;
     m_eeCycle += elapsed;
-    m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
-    if (m_pendingEeTimerInterrupts != 0u)
+    if (g_ps2CuedEeTimerCount.load(std::memory_order_relaxed) != 0)
     {
-        m_checkpointPending.store(true, std::memory_order_release);
+        const uint32_t irqs = m_runtime.memory().advanceEeTimers(elapsed);
+        if (irqs != 0u)
+        {
+            m_pendingEeTimerInterrupts |= irqs;
+            m_checkpointPending.store(true, std::memory_order_release);
+        }
     }
 }
 
@@ -1464,11 +1680,16 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     GuestThread *owner = currentThread();
     assert(owner != nullptr);
     assert(!invocations.empty());
+    uint32_t sharedStackTop = 0u;
     for (auto it = invocations.rbegin(); it != invocations.rend(); ++it)
     {
         if (getRegU32(&it->context, 29) == 0u)
         {
-            SET_GPR_U32(&it->context, 29, invocationStackTop());
+            if (sharedStackTop == 0u)
+            {
+                sharedStackTop = invocationStackTop();
+            }
+            SET_GPR_U32(&it->context, 29, sharedStackTop);
         }
         it->sequence = ++m_invocationSequence;
         owner->invocations.push_back(std::move(*it));
@@ -1500,30 +1721,39 @@ uint32_t EeScheduler::invocationStackTop()
     {
         throw std::logic_error("EE invocation stack requested without a current guest context");
     }
-    const size_t depth = owner ? owner->invocations.size() : 0u;
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(owner->id)) << 32u) |
-                         static_cast<uint32_t>(depth);
-    const auto existing = m_invocationStackTops.find(key);
-    if (existing != m_invocationStackTops.end())
-    {
-        return existing->second;
-    }
-    constexpr uint32_t kInvocationStackSize = 0x4000u;
-    uint32_t top = 0u;
-    if (!m_freeInvocationStacks.empty())
-    {
-        top = m_freeInvocationStacks.back();
-        m_freeInvocationStacks.pop_back();
-    }
-    else
-    {
-        top = m_runtime.reserveAsyncCallbackStack(kInvocationStackSize, 16u);
-    }
+    const uint32_t top = tryAcquireInvocationStackTop(m_invocationStackTops,
+                                                      m_freeInvocationStacks,
+                                                      m_threads,
+                                                      m_runtime,
+                                                      *owner);
     if (top == 0u)
     {
+        std::fprintf(stderr,
+                     "[ee] invocation stack space exhausted: owner=%d depth=%zu active_keys=%zu free=%zu threads=%zu pending=%zu pool_top=0x%08x floor=0x%08x\n",
+                     owner->id,
+                     owner->invocations.size(),
+                     m_invocationStackTops.size(),
+                     m_freeInvocationStacks.size(),
+                     m_threads.size(),
+                     m_pendingInvocations.size(),
+                     m_runtime.asyncCallbackStackTop(),
+                     m_runtime.guestHeapHardLimit());
+        for (const auto &[entryKey, entryTop] : m_invocationStackTops)
+        {
+            const int tid = static_cast<int>(static_cast<uint32_t>(entryKey >> 32u));
+            const uint32_t d = static_cast<uint32_t>(entryKey & 0xFFFFFFFFull);
+            const GuestThread *t = thread(tid);
+            std::fprintf(stderr,
+                         "  slot tid=%d depth=%u top=0x%08x live_inv=%zu status=%d in_guest=%d\n",
+                         tid,
+                         d,
+                         entryTop,
+                         t ? t->invocations.size() : 0u,
+                         t ? static_cast<int>(t->status) : -1,
+                         t ? static_cast<int>(t->inGuestCall) : 0);
+        }
         throw std::runtime_error("EE invocation stack space exhausted");
     }
-    m_invocationStackTops.emplace(key, top);
     return top;
 }
 
@@ -1694,6 +1924,56 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
     // The host presenter also observes this clock. m_vsyncTick belongs to the
     // executor; VBlankStart publishes the same value through the GS atomic.
     return m_runtime.memory().gs().vsyncTick.load(std::memory_order_acquire);
+}
+
+uint64_t EeScheduler::currentPresentTick() const noexcept
+{
+    return m_presentTick.load(std::memory_order_acquire);
+}
+
+std::chrono::steady_clock::time_point EeScheduler::lastPresentTickHostTime() const noexcept
+{
+    const int64_t nanos = m_lastPresentTickHostNanos.load(std::memory_order_acquire);
+    if (nanos == 0)
+    {
+        return {};
+    }
+    return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(nanos));
+}
+
+bool EeScheduler::waitForPresentTick(uint64_t afterTick, std::chrono::microseconds timeout)
+{
+    std::unique_lock lock(m_presentMutex);
+    return m_presentCv.wait_for(lock, timeout, [this, afterTick]()
+                                { return m_presentTick.load(std::memory_order_acquire) != afterTick ||
+                                         m_stopRequested.load(std::memory_order_acquire); });
+}
+
+void EeScheduler::nudgeVBlankPhase(std::chrono::nanoseconds delta) noexcept
+{
+    m_vblankPhaseNudgeNanos.store(delta.count(), std::memory_order_release);
+}
+
+void EeScheduler::publishPresentTick(uint64_t tick) noexcept
+{
+    const auto nowNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    m_lastPresentTickHostNanos.store(nowNanos, std::memory_order_release);
+    {
+        std::lock_guard lock(m_presentMutex);
+        m_presentTick.store(tick, std::memory_order_release);
+    }
+    m_presentCv.notify_all();
+}
+
+void EeScheduler::flushPendingPresentTick() noexcept
+{
+    if (m_pendingPresentTick > m_presentTick.load(std::memory_order_relaxed) &&
+        !m_vblankStartNeedsGuestTurn)
+    {
+        publishPresentTick(m_pendingPresentTick);
+    }
 }
 
 uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
@@ -2088,9 +2368,62 @@ void EeScheduler::runPendingGuestCall()
     {
         m_insideInterrupt = m_pendingInsideInterrupt;
         m_guestExecuting.store(true, std::memory_order_release);
-        if (function != nullptr && context != nullptr)
+        const int32_t activeThreadId = m_dispatchedThreadId;
+        for (uint32_t chain = 0u; function != nullptr && context != nullptr; ++chain)
         {
             function(m_rdram, context, &m_runtime);
+            if (chain >= 255u ||
+                g_eeDispatchHistogramInterval != 0u ||
+                m_debugPublishCountdown == 0u ||
+                (m_stopRequested.load(std::memory_order_relaxed) |
+                 m_checkpointPending.load(std::memory_order_relaxed)) ||
+                m_pendingEventCount.load(std::memory_order_relaxed) != 0u ||
+                m_rescheduleRequested ||
+                m_pendingEeTimerInterrupts != 0u ||
+                m_runtime.memory().m_pendingVifInterrupts.load(std::memory_order_relaxed) != 0u ||
+                !m_pendingInvocations.empty() ||
+                m_currentThreadId != activeThreadId ||
+                m_dispatchedThreadId != activeThreadId)
+            {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                break;
+            }
+            const uint64_t nextDeadline = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+            if (nextDeadline != 0u && m_eeCycle >= nextDeadline)
+            {
+                break;
+            }
+            GuestThread *running = currentThread();
+            if (!running || running->resumeCompletion || &running->activeContext() != context ||
+                context->pc == 0u)
+            {
+                break;
+            }
+
+            --m_debugPublishCountdown;
+
+            PS2Runtime::RecompiledFunction nextFn = m_runtime.lookupFunctionOrNull(context->pc);
+            if (!nextFn)
+            {
+                break;
+            }
+            static thread_local uint32_t s_chainDispatchBatch = 0u;
+            if ((++s_chainDispatchBatch & 63u) == 0u)
+            {
+                g_eeGuestDispatchCount.fetch_add(64u, std::memory_order_relaxed);
+            }
+            if (checkpointDueFast(kGuestDispatchCycles))
+            {
+                break;
+            }
+            function = nextFn;
+        }
+        if (context != nullptr)
+        {
+            m_runtime.m_debugPc.store(context->pc, std::memory_order_relaxed);
+            m_runtime.m_debugRa.store(getRegU32(context, 31), std::memory_order_relaxed);
+            m_runtime.m_debugSp.store(getRegU32(context, 29), std::memory_order_relaxed);
+            m_runtime.m_debugGp.store(getRegU32(context, 28), std::memory_order_relaxed);
         }
     }
     catch (const EeDispatcherTransfer &)
@@ -2128,7 +2461,11 @@ void EeScheduler::enterGuest(GuestThread &thread)
     }
 
     assert(m_activeFiber == nullptr && "guest fibers must not nest");
-    g_eeEnterGuestCount.fetch_add(1u, std::memory_order_relaxed);
+    static thread_local uint32_t s_enterGuestBatch = 0u;
+    if ((++s_enterGuestBatch & 63u) == 0u)
+    {
+        g_eeEnterGuestCount.fetch_add(64u, std::memory_order_relaxed);
+    }
     EeFiber *previous = m_activeFiber;
     m_activeFiber = thread.fiber.get();
     m_dispatchedThreadId = thread.id;
@@ -2168,6 +2505,7 @@ void EeScheduler::makeDormant(GuestThread &item)
     item.suspendCount = 0;
     item.wakeupCount = 0;
     item.invocations.clear();
+    releaseInvocationStacks(item.id);
 }
 
 void EeScheduler::removeFromWaitObject(GuestThread &item)
@@ -2287,7 +2625,11 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
-    g_eeProcessPendingEventsCount.fetch_add(1u, std::memory_order_relaxed);
+    static thread_local uint32_t s_pumpBatch = 0u;
+    if ((++s_pumpBatch & 63u) == 0u)
+    {
+        g_eeProcessPendingEventsCount.fetch_add(64u, std::memory_order_relaxed);
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;
@@ -2430,12 +2772,17 @@ void EeScheduler::processDueDeadlines()
                 // Both children belong to this same host VBlank boundary.
                 const auto now = pacingNow();
                 const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, kVBlankPeriod);
+                const int64_t nudgeNanos = m_vblankPhaseNudgeNanos.exchange(0, std::memory_order_acq_rel);
+                const auto phaseNudge =
+                    (nudgeNanos != 0 && hostSpeed() == 1.0 && !hostPaused())
+                        ? std::chrono::nanoseconds(nudgeNanos)
+                        : std::chrono::nanoseconds::zero();
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              boundary.host + kVBlankPeriod,
+                              boundary.host + kVBlankPeriod + phaseNudge,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2452,6 +2799,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        m_vblankStartNeedsGuestTurn = true;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2490,8 +2838,33 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::ExternalWake:
         completeExternalWait(event.id, event.value, KE_OK);
         break;
+    case EeEventType::HostTask:
+    {
+        std::function<void()> task;
+        {
+            std::lock_guard lock(m_eventMutex);
+            if (!m_hostTasks.empty())
+            {
+                task = std::move(m_hostTasks.front());
+                m_hostTasks.pop_front();
+            }
+        }
+        if (task)
+        {
+            task();
+        }
+        break;
+    }
     case EeEventType::VBlankEnd:
         dispatchIrq(false, 3u);
+        {
+            const uint64_t tick = event.value != 0u ? event.value : m_vsyncTick;
+            m_pendingPresentTick = tick;
+            if (!m_running.load(std::memory_order_relaxed) || !m_vblankStartNeedsGuestTurn)
+            {
+                publishPresentTick(tick);
+            }
+        }
         break;
     case EeEventType::Dmac:
         break;

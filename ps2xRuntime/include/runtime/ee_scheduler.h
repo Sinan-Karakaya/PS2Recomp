@@ -26,6 +26,8 @@ struct EeDispatcherTransfer final
 {
 };
 
+extern std::atomic<int32_t> g_ps2CuedEeTimerCount;
+
 enum class EeThreadStatus : uint8_t
 {
     Running,
@@ -242,6 +244,7 @@ enum class EeEventType : uint8_t
     Dmac,
     ExternalWake,
     Alarm,
+    HostTask,
 };
 
 struct EeEvent
@@ -291,8 +294,53 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    // Host work that completes later (e.g. a disk read) hands its completion
+    // here, from any thread. The task then runs on the executor between guest
+    // turns.
+    void postHostCompletion(std::function<void()> task);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    [[nodiscard]] bool checkpointDueFast(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint64_t elapsed = static_cast<uint64_t>(cycles != 0u ? cycles : 1u) * m_cycleScale;
+        m_eeCycle += elapsed;
+        if (g_ps2CuedEeTimerCount.load(std::memory_order_relaxed) != 0)
+        {
+            return checkpointDueSlow(elapsed);
+        }
+        if (m_checkpointPending.load(std::memory_order_relaxed) |
+            m_stopRequested.load(std::memory_order_relaxed))
+        {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+        if ((nextEventCycle != 0u && m_eeCycle >= nextEventCycle) || m_eeCycle >= m_sliceEndCycle)
+        {
+            return checkpointDueSlow(0u);
+        }
+        return false;
+    }
     void accountCycles(uint32_t cycles) noexcept;
+    [[nodiscard]] bool dispatchHistogramEnabled() const noexcept { return m_dispatchHistogramEnabled; }
+    [[nodiscard]] bool hasPendingCheckpoint() const noexcept
+    {
+        return (m_checkpointPending.load(std::memory_order_relaxed) |
+                m_stopRequested.load(std::memory_order_relaxed)) ||
+               m_rescheduleRequested ||
+               m_pendingEeTimerInterrupts != 0u;
+    }
+    [[nodiscard]] bool canContinueInlineChain() const noexcept
+    {
+        return !m_dispatchHistogramEnabled &&
+               m_pendingEventCount.load(std::memory_order_relaxed) == 0u &&
+               !m_rescheduleRequested &&
+               m_pendingEeTimerInterrupts == 0u &&
+               m_pendingInvocations.empty() &&
+               m_currentThreadId == m_dispatchedThreadId &&
+               m_dispatchedThreadId != 0;
+    }
+    uint32_t &branchStatsBatch() noexcept { return m_branchStatsBatch; }
+    uint32_t &chkptStatsBatch() noexcept { return m_chkptStatsBatch; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -348,6 +396,10 @@ public:
     void dispatchIrq(bool dmac, uint32_t cause);
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
+    [[nodiscard]] uint64_t currentPresentTick() const noexcept;
+    [[nodiscard]] std::chrono::steady_clock::time_point lastPresentTickHostTime() const noexcept;
+    bool waitForPresentTick(uint64_t afterTick, std::chrono::microseconds timeout);
+    void nudgeVBlankPhase(std::chrono::nanoseconds delta) noexcept;
     // EE cycles charged so far. Executor only.
     [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
@@ -453,8 +505,11 @@ private:
     bool pacingWaitUntil(std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::time_point deadline,
                          Predicate predicate);
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
+    [[nodiscard]] bool checkpointDueSlow(uint64_t timerElapsed) noexcept;
     void renewTimeSlice();
     void copyMainContextToRuntime();
+    void publishPresentTick(uint64_t tick) noexcept;
+    void flushPendingPresentTick() noexcept;
 
     PS2Runtime &m_runtime;
     uint8_t *m_rdram = nullptr;
@@ -506,6 +561,10 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+    uint64_t m_cycleScale = 1ull;
+    uint32_t m_branchStatsBatch = 0u;
+    uint32_t m_chkptStatsBatch = 0u;
+    bool m_dispatchHistogramEnabled = false;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};
@@ -530,6 +589,8 @@ private:
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<EeEvent> m_events;
+    // Completion tasks for HostTask events, in the same FIFO order.
+    std::deque<std::function<void()>> m_hostTasks;
     // Nonzero while m_events has anything in it. The post-dispatch pump's
     // tail used to take m_eventMutex to ask m_events.empty(); at the movie
     // thread's ~4M pumps a second that mutex pair was measurable, and the
@@ -541,6 +602,13 @@ private:
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
     uint64_t m_vsyncTick = 0;
+    std::atomic<uint64_t> m_presentTick{0};
+    std::atomic<int64_t> m_lastPresentTickHostNanos{0};
+    std::atomic<int64_t> m_vblankPhaseNudgeNanos{0};
+    uint64_t m_pendingPresentTick = 0;
+    bool m_vblankStartNeedsGuestTurn = false;
+    mutable std::mutex m_presentMutex;
+    std::condition_variable m_presentCv;
     uint32_t m_vsyncFlagAddress = 0;
     uint32_t m_vsyncTickAddress = 0;
     uint32_t m_gsVSyncCallback = 0;

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace
@@ -1153,6 +1154,89 @@ void register_ps2_vu_tests()
             float out[16]{};
             readMat4(env, kDst, out);
             t.IsTrue(nearlyEqual(out[0], 0.0f), "DropShadowMatrix point mode should subtract d before scaling by k");
+        });
+
+        tc.Run("COP1_R5900_saturation", [](TestCase &t)
+        {
+            const float negSqrt = FPU_SQRT_S(-4.0f);
+            t.IsTrue(std::isfinite(negSqrt) && nearlyEqual(negSqrt, 2.0f),
+                     "FPU_SQRT_S computes sqrt(|ft|) without NaN");
+
+            uint32_t fcr31 = 0;
+            const float divZeroPos = ps2_fpu_div_s(5.0f, 0.0f, &fcr31);
+            t.IsTrue(std::isfinite(divZeroPos) && divZeroPos > 3.0e38f && (fcr31 & 0x100000u) != 0,
+                     "ps2_fpu_div_s by +0 saturates to +FLT_MAX and sets DZ");
+
+            fcr31 = 0;
+            const float divZeroNeg = ps2_fpu_div_s(-5.0f, 0.0f, &fcr31);
+            t.IsTrue(std::isfinite(divZeroNeg) && divZeroNeg < -3.0e38f && (fcr31 & 0x100000u) != 0,
+                     "ps2_fpu_div_s by +0 with negative numerator saturates to -FLT_MAX");
+
+            const float divZeroBothZero = ps2_fpu_div_s(0.0f, 0.0f, &fcr31);
+            t.IsTrue(std::isfinite(divZeroBothZero), "0.0f / 0.0f never produces NaN");
+
+            const float rsqrtNeg = ps2_fpu_rsqrt_s(6.0f, -9.0f, &fcr31);
+            t.IsTrue(std::isfinite(rsqrtNeg) && nearlyEqual(rsqrtNeg, 2.0f),
+                     "ps2_fpu_rsqrt_s uses |ft| without NaN");
+
+            const float rsqrtZero = ps2_fpu_rsqrt_s(-1.0f, 0.0f, &fcr31);
+            t.IsTrue(std::isfinite(rsqrtZero) && rsqrtZero < -3.0e38f,
+                     "ps2_fpu_rsqrt_s by 0 saturates to +-FLT_MAX");
+        });
+
+        tc.Run("COP1_R5900_cvt_w_s_truncation", [](TestCase &t)
+        {
+            auto fromBits = [](uint32_t bits)
+            {
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+
+            // Positive truncation across half-integers
+            t.Equals(FPU_CVT_W_S(0.0f), int32_t{0}, "FPU_CVT_W_S(0.0f)");
+            t.Equals(FPU_CVT_W_S(0.499f), int32_t{0}, "FPU_CVT_W_S(0.499f)");
+            t.Equals(FPU_CVT_W_S(0.5f), int32_t{0}, "FPU_CVT_W_S(0.5f) truncates");
+            t.Equals(FPU_CVT_W_S(0.5833333f), int32_t{0}, "FPU_CVT_W_S(0.5833333f) truncates");
+            t.Equals(FPU_CVT_W_S(0.999f), int32_t{0}, "FPU_CVT_W_S(0.999f) truncates");
+            t.Equals(FPU_CVT_W_S(1.0f), int32_t{1}, "FPU_CVT_W_S(1.0f)");
+            t.Equals(FPU_CVT_W_S(1.5f), int32_t{1}, "FPU_CVT_W_S(1.5f) truncates");
+            t.Equals(FPU_CVT_W_S(1.999f), int32_t{1}, "FPU_CVT_W_S(1.999f) truncates");
+            t.Equals(FPU_CVT_W_S(2.5f), int32_t{2}, "FPU_CVT_W_S(2.5f) truncates");
+
+            // Negative truncation toward zero
+            t.Equals(FPU_CVT_W_S(-0.0f), int32_t{0}, "FPU_CVT_W_S(-0.0f)");
+            t.Equals(FPU_CVT_W_S(-0.5f), int32_t{0}, "FPU_CVT_W_S(-0.5f) truncates toward zero");
+            t.Equals(FPU_CVT_W_S(-0.5833333f), int32_t{0}, "FPU_CVT_W_S(-0.5833333f) truncates toward zero");
+            t.Equals(FPU_CVT_W_S(-0.999f), int32_t{0}, "FPU_CVT_W_S(-0.999f) truncates toward zero");
+            t.Equals(FPU_CVT_W_S(-1.0f), int32_t{-1}, "FPU_CVT_W_S(-1.0f)");
+            t.Equals(FPU_CVT_W_S(-1.5f), int32_t{-1}, "FPU_CVT_W_S(-1.5f) truncates toward zero");
+            t.Equals(FPU_CVT_W_S(-1.999f), int32_t{-1}, "FPU_CVT_W_S(-1.999f) truncates toward zero");
+            t.Equals(FPU_CVT_W_S(-2.5f), int32_t{-2}, "FPU_CVT_W_S(-2.5f) truncates toward zero");
+
+            // Exact int32 boundaries and overflow saturation
+            t.Equals(FPU_CVT_W_S(2147483520.0f), int32_t{2147483520}, "FPU_CVT_W_S max exact float");
+            t.Equals(FPU_CVT_W_S(-2147483520.0f), int32_t{-2147483520}, "FPU_CVT_W_S min exact neg float");
+            t.Equals(FPU_CVT_W_S(2147483648.0f), INT32_MAX, "FPU_CVT_W_S(2^31) saturates to INT32_MAX");
+            t.Equals(FPU_CVT_W_S(-2147483648.0f), INT32_MIN, "FPU_CVT_W_S(-2^31) saturates to INT32_MIN");
+            t.Equals(FPU_CVT_W_S(3.4e38f), INT32_MAX, "FPU_CVT_W_S(+3.4e38) saturates to INT32_MAX");
+            t.Equals(FPU_CVT_W_S(-3.4e38f), INT32_MIN, "FPU_CVT_W_S(-3.4e38) saturates to INT32_MIN");
+            t.Equals(FPU_CVT_W_S(std::numeric_limits<float>::infinity()), INT32_MAX, "FPU_CVT_W_S(+Inf)");
+            t.Equals(FPU_CVT_W_S(-std::numeric_limits<float>::infinity()), INT32_MIN, "FPU_CVT_W_S(-Inf)");
+            t.Equals(FPU_CVT_W_S(fromBits(0x7FC00000u)), INT32_MAX, "FPU_CVT_W_S(+NaN)");
+            t.Equals(FPU_CVT_W_S(fromBits(0xFFC00000u)), INT32_MIN, "FPU_CVT_W_S(-NaN)");
+            t.Equals(FPU_TRUNC_W_S(0.75f), int32_t{0}, "FPU_TRUNC_W_S(0.75f)");
+            t.Equals(FPU_TRUNC_W_S(-0.75f), int32_t{0}, "FPU_TRUNC_W_S(-0.75f)");
+
+            // Regression check mimicking FUN_00157a00 fractional-frame progression
+            for (int32_t k = 0; k < 24; ++k)
+            {
+                const float time = static_cast<float>(k) / 12.0f;
+                const int32_t idx = FPU_CVT_W_S(time);
+                const float frac = time - static_cast<float>(idx);
+                t.Equals(idx, k / 12, "Fractional frame index truncates toward zero");
+                t.IsTrue(frac >= 0.0f && frac < 1.0f, "Fractional frame offset stays in [0, 1)");
+            }
         });
     });
 }

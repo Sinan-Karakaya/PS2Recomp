@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -252,8 +255,15 @@ void register_ps2_vu1_upper_engine_tests() {
             constexpr uint32_t nop = 0x2ffu;
             std::array<uint32_t, 8> code{0u, nop, 0u, nop, 0u, nop, 0u, nop};
             const int oldRounding = std::fegetround();
+#if defined(_M_X64) || defined(__x86_64__)
+            // The oracle runs inside VU1Interpreter::run(), which also sets DAZ.
+            struct RestoreRounding { int mode; unsigned csr = _mm_getcsr(); ~RestoreRounding() { std::fesetround(mode); _mm_setcsr(csr); } } restore{oldRounding};
+            std::fesetround(FE_TOWARDZERO);
+            _mm_setcsr(_mm_getcsr() | 0x0040u);
+#else
             struct RestoreRounding { int mode; ~RestoreRounding() { std::fesetround(mode); } } restore{oldRounding};
             std::fesetround(FE_TOWARDZERO);
+#endif
             unsigned comparisons = 0u;
             for (unsigned special = 0; special < 2u; ++special) {
                 for (unsigned op = 0; op < (special ? 0x31u : 0x30u); ++op) {

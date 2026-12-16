@@ -1097,11 +1097,16 @@ constexpr VU1Interpreter::InstructionUsage VU1Interpreter::decodeLowerUsage(uint
     {
     case 0x30:
     case 0x31:
+    {
         usage.pipeline = PipelineFmac;
         usage.latency = 4u;
-        addVfRead(usage, vfS, special == 0x31u ? 0xFu : dest);
+        const uint8_t readLanes = special == 0x31u
+                                      ? static_cast<uint8_t>(((dest & 0xEu) >> 1u) | ((dest & 0x1u) << 3u))
+                                      : dest;
+        addVfRead(usage, vfS, readLanes);
         addVfWrite(usage, vfT, dest);
         break;
+    }
     case 0x34:
     case 0x36:
         usage.pipeline = PipelineLsu;

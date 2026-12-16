@@ -304,6 +304,52 @@ int main() {
             t.IsTrue(real > 9 * period && real < 10 * period + 1ms,
                      "back at real time, with no debt from the unpaced run");
         });
+        tc.Run("present tick publishes on VBlankEnd rather than VBlankStart", [](TestCase &t) {
+            Fixture fixture;
+            t.IsTrue(fixture.initialize(), "fixture initializes");
+            t.Equals(fixture.scheduler.currentPresentTick(), uint64_t{0}, "initial present tick is zero");
+            for (uint64_t field = 1; field <= 2; ++field) {
+                EeSchedulerPacingTestAccess::cycle(fixture.scheduler, field * periodCycles);
+                EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+                t.Equals(fixture.scheduler.currentVSyncTick(), field, "vsync tick increments at VBlankStart");
+                t.Equals(fixture.scheduler.currentPresentTick(), field - 1u,
+                         "present tick waits until VBlankEnd");
+                EeSchedulerPacingTestAccess::cycle(fixture.scheduler, field * periodCycles + durationCycles);
+                EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+                t.Equals(fixture.scheduler.currentVSyncTick(), field, "vsync tick stays at current field on VBlankEnd");
+                t.Equals(fixture.scheduler.currentPresentTick(), field,
+                         "present tick publishes at VBlankEnd");
+            }
+        });
+        tc.Run("vblank phase nudge shifts next start only at normal speed", [](TestCase &t) {
+            Fixture fixture;
+            t.IsTrue(fixture.initialize(), "fixture initializes");
+            const auto epoch = fixture.clock.time;
+            fixture.scheduler.nudgeVBlankPhase(200us);
+            EeSchedulerPacingTestAccess::cycle(fixture.scheduler, periodCycles);
+            EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+            auto afterFirst = EeSchedulerPacingTestAccess::deadlines(fixture.scheduler);
+            t.Equals(afterFirst.size(), size_t{2}, "end and next start remain scheduled");
+            t.IsTrue(afterFirst[0].host == epoch + period + duration,
+                     "VBlankEnd deadline stays on current field boundary");
+            t.IsTrue(afterFirst[1].host == epoch + 2 * period + 200us,
+                     "next VBlankStart deadline shifts by phase nudge");
+
+            EeSchedulerPacingTestAccess::cycle(fixture.scheduler, 2 * periodCycles);
+            EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+            auto afterSecond = EeSchedulerPacingTestAccess::deadlines(fixture.scheduler);
+            t.IsTrue(afterSecond[1].host == epoch + 3 * period + 200us,
+                     "phase nudge is one-shot and preserves period spacing afterward");
+
+            const auto prevStartHost = afterSecond[1].host;
+            fixture.scheduler.setHostSpeed(2.0);
+            fixture.scheduler.nudgeVBlankPhase(200us);
+            EeSchedulerPacingTestAccess::cycle(fixture.scheduler, 3 * periodCycles);
+            EeSchedulerPacingTestAccess::pump(fixture.scheduler);
+            auto afterSpedUp = EeSchedulerPacingTestAccess::deadlines(fixture.scheduler);
+            t.IsTrue(afterSpedUp[1].host == prevStartHost + period,
+                     "phase nudge is ignored when host speed is not 1.0");
+        });
     });
     return MiniTest::Run();
 }

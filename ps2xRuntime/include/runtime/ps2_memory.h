@@ -323,6 +323,12 @@ public:
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
+
+    // Called before the CPU writes VU1 memory: `top` is the VIF1 TOPS buffer
+    // about to be overwritten, or kVu1BarrierAll for code/absolute writes.
+    static constexpr uint32_t kVu1BarrierAll = 0xFFFFFFFFu;
+    using Vu1WriteBarrier = std::function<void(uint32_t top)>;
+    void setVu1WriteBarrier(Vu1WriteBarrier cb) { m_vu1WriteBarrier = std::move(cb); }
     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
     void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
 
@@ -405,6 +411,7 @@ public:
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;
     Vu1MscalCallback m_vu1MscalCallback;
+    Vu1WriteBarrier m_vu1WriteBarrier;
     Vu1MscntCallback m_vu1MscntCallback;
 
     uint8_t *m_vu0Code = nullptr;

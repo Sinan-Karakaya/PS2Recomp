@@ -63,15 +63,30 @@ struct Entry
 // cycle budget does not end one part-way in ordinary use.
 inline constexpr uint64_t kMinimumBudget = 4096u;
 
+// True when the routines were generated with --block-sync-kick: an XGKICK
+// transfer then syncs at the end of a block, so a routine can report another
+// cycle count than the interpreter for the same program.
+bool compiledWithBlockSyncKick();
+
 Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
 
 // find() remembers its answers by code address and generation, which a new
 // interpreter or memory can repeat; a VU1 reset starts the answers over.
 void forgetRoutines();
 
-// With PS2_VU_PROGRAM_PROFILE set, save the microcode image and entry of a
-// routine that has no compiled version, for compile_vu_programs.py.
-void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc);
+// Called where a VU1 program is entered or left at a PC with no compiled
+// routine, so the interpreter takes it. In a build that has compiled programs,
+// each image and entry is reported once on stderr, since the program is correct
+// but slower and nothing else says it happened. With PS2_VU_PROGRAM_PROFILE set,
+// also save the microcode image and entry, for compile_vu_programs.py.
+// `generation` is the microcode's code generation, as find() takes it.
+void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
+
+// How many distinct images and entries recordMissing has reported so far.
+uint32_t reportedMissingCount();
+
+// Starts the reports over, so a test does not depend on what ran before it.
+void forgetReportedMissing();
 
 // Replaces the directory PS2_VU_PROGRAM_PROFILE named; empty stops recording.
 void setProfileDirectory(std::string directory);
@@ -99,9 +114,18 @@ struct Access
     static uint64_t cycle(const VU1Interpreter &vu) { return vu.m_cycle; }
     static void setCycle(VU1Interpreter &vu, uint64_t cycle) { vu.m_cycle = cycle; }
     static uint8_t *data(VU1Interpreter &vu) { return vu.m_activeVuData; }
+    using Xgkick = VU1Interpreter::XgkickPipeline;
+    static constexpr uint32_t kXgkickBufferSize = VU1Interpreter::XgkickPipeline::kBufferSize;
     static bool xgkickActive(const VU1Interpreter &vu) { return vu.m_xgkick.active; }
+    static Xgkick &xgkick(VU1Interpreter &vu) { return vu.m_xgkick; }
+    static uint32_t dataSize(const VU1Interpreter &vu) { return vu.m_activeVuDataSize; }
     static void startXgkick(VU1Interpreter &vu, uint32_t address) { vu.startXgkick(address); }
     static void progressXgkick(VU1Interpreter &vu) { vu.progressXgkick(); }
+    static void finishXgkick(VU1Interpreter &vu) { vu.finishXgkick(); }
+    static void reportReserved(VU1Interpreter &vu, bool upper, uint32_t instr)
+    {
+        vu.reportReservedInstruction(upper, instr);
+    }
     static ScalarEntry &fdiv(VU1Interpreter &vu) { return vu.m_fdiv; }
     static std::array<ScalarEntry, 2> &efu(VU1Interpreter &vu) { return vu.m_efu; }
     static uint64_t efuResourceReady(const VU1Interpreter &vu) { return vu.m_efuResourceReady; }
@@ -112,18 +136,23 @@ struct Access
     static void queueP(VU1Interpreter &vu, float value, uint32_t latency) { vu.queueP(value, latency); }
     static uint64_t codeGeneration(const VU1Interpreter &vu)
     {
-        return vu.m_activeMemory ? vu.m_activeMemory->getVU1CodeGeneration() : 0u;
+        if (!vu.m_activeMemory)
+            return 0u;
+        return vu.m_unit == Unit::VU1 ? vu.m_activeMemory->getVU1CodeGeneration()
+                                      : vu.m_activeMemory->getVU0CodeGeneration();
     }
+    static Unit unit(const VU1Interpreter &vu) { return vu.m_unit; }
     static uint32_t workingClip(const VU1Interpreter &vu) { return vu.m_workingClip; }
 
     // Nothing issued earlier can still change state or stall a pair.
     static bool drained(const VU1Interpreter &vu)
     {
-        return vu.m_unit == Unit::VU1 && vu.m_useCompiledExecution && !vu.pipelinesPending() &&
+        const uint32_t expectedDataSize = (vu.m_unit == Unit::VU1) ? 16384u : 4096u;
+        return vu.m_useCompiledExecution && !vu.pipelinesPending() &&
                !vu.m_state.branchPending && !vu.m_state.ebit && !vu.m_state.haltAfterDelaySlot &&
                !vu.m_stopRequested && !vu.m_pendingHaltD && !vu.m_pendingHaltT &&
                !vu.m_state.dBitEnabled && !vu.m_state.tBitEnabled && vu.m_activeVuData &&
-               vu.m_activeVuDataSize == 16384u && vu.m_activeMemory;
+               vu.m_activeVuDataSize == expectedDataSize && vu.m_activeMemory;
     }
 
     static int32_t branchBackup(const VU1Interpreter &vu, uint32_t &reg)
@@ -305,7 +334,7 @@ constexpr uint32_t statusOf(uint32_t mac)
            ((mac & 0x0F00u) != 0u ? 4u : 0u) | ((mac & 0xF000u) != 0u ? 8u : 0u);
 }
 
-constexpr uint32_t spreadStatus(uint32_t status)
+PS2_VU_FORCE_INLINE constexpr uint32_t spreadStatus(uint32_t status)
 {
     return (status & 1u) | ((status & 2u) << 3u) | ((status & 4u) << 6u) | ((status & 8u) << 9u);
 }
@@ -374,14 +403,33 @@ PS2_VU_FORCE_INLINE __m128 flushDenormals(__m128 value)
     return _mm_andnot_ps(_mm_and_ps(tiny, magnitude), value);
 }
 
+// Match ps2_vu_detail::upper::normalizeOperand across all 4 lanes.
+PS2_VU_FORCE_INLINE __m128 normalizeOperands(__m128 value)
+{
+    const __m128i bits = _mm_castps_si128(value);
+    const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(static_cast<int32_t>(0x80000000u)));
+    const __m128i expMask = _mm_set1_epi32(0x7F800000);
+    const __m128i exp = _mm_and_si128(bits, expMask);
+    const __m128i isZeroExp = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+    const __m128i isMaxExp = _mm_cmpeq_epi32(exp, expMask);
+    const __m128i fltMaxSigned = _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF));
+    __m128i res = _mm_or_si128(_mm_and_si128(isZeroExp, sign),
+                               _mm_andnot_si128(isZeroExp, bits));
+    res = _mm_or_si128(_mm_and_si128(isMaxExp, fltMaxSigned),
+                       _mm_andnot_si128(isMaxExp, res));
+    return _mm_castsi128_ps(res);
+}
+
 // Rounds like the interpreter's acc + fs * ft, which GCC and Clang fuse by
-// default wherever FMA is available. AArch64 only gets here in tests.
+// default wherever FMA is available and MSVC fuses under /fp:fast with AVX2
+// (the VU sources build with /fp:precise, which does not). AArch64 only gets
+// here in tests.
 template <bool Subtract>
 PS2_VU_FORCE_INLINE __m128 productSum(__m128 acc, __m128 left, __m128 right)
 {
 #if defined(__aarch64__)
     return Subtract ? vfmsq_f32(acc, left, right) : vfmaq_f32(acc, left, right);
-#elif defined(__FMA__)
+#elif defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__) && defined(_M_FP_FAST))
     return Subtract ? _mm_fnmadd_ps(left, right, acc) : _mm_fmadd_ps(left, right, acc);
 #else
     const __m128 product = _mm_mul_ps(left, right);
@@ -422,9 +470,16 @@ private:
     static constexpr uint32_t kMaxBlockPairs = 128u;
     static_assert(kFlagSlots >= 2u * kMaxBlockPairs + 16u);
 
+    struct SyncResult
+    {
+        uint32_t finishCycle;
+        bool active;
+    };
+
     struct Clock
     {
         uint32_t cycle;
+        uint32_t finishCycle;
         bool kicking;
     };
 
@@ -440,10 +495,13 @@ private:
 
     // Rare paths. The Frame passes what they need and takes back what they change.
     // exactUpper is the interpreter's full arithmetic, only needed for results
-    // near the range limits; it leaves its result in m_upper.
-    void exactUpper(uint32_t upper);
+    // near the range limits; it leaves its result in m_upper and queues any FMAC flags.
+    PendingFlags *exactUpper(uint32_t upper, uint32_t cycle, PendingFlags *flagTail);
     Clock stall(uint32_t cycle, uint32_t target, uint32_t pc, bool untilIdle);
     bool progressKick(uint32_t cycle, uint32_t nextPc);
+    uint32_t computeKickFinishCycle() const;
+    SyncResult syncKick(uint32_t targetCycle, uint32_t pc);
+    Clock finishKick(uint32_t cycle, uint32_t target, uint32_t kickFinishCycle, uint32_t pc);
     PendingFlags *commitFlags(PendingFlags *head, PendingFlags *tail, uint32_t upTo);
     FlagRange makeRoom(PendingFlags *head, PendingFlags *tail, uint32_t cycle);
     void cancelSameCycle(PendingFlags *head, PendingFlags *tail, uint32_t cycle, uint32_t writes);
@@ -458,6 +516,8 @@ private:
     uint8_t *m_data;
     uint64_t m_base;
     uint64_t m_generation;
+    uint32_t m_pcMask;
+    uint32_t m_dataMask;
     std::array<std::array<uint32_t, 4>, 32> m_vfReady{};
     std::array<uint32_t, 16> m_viReady{};
     // Not cleared: a run starts every MSCAL and only ever reads what it queued.
@@ -474,6 +534,8 @@ private:
     int32_t m_backupValue = 0;
     uint32_t m_backupReg = 0u;
     bool m_kickActive = false;
+    uint32_t m_kickCycle = 0u;
+    uint32_t m_kickFinishCycle = std::numeric_limits<uint32_t>::max();
     bool m_stale = false;
     bool m_finished = false;
     bool m_ended = false;
@@ -492,42 +554,166 @@ public:
           m_limit(budgetEnd > run.m_base ? budgetEnd - run.m_base : 0u), m_pairs(run.m_pairs),
           m_cycle(run.m_cycle), m_flagHead(run.m_flagHead), m_flagTail(run.m_flagTail),
           m_workingClip(run.m_workingClip), m_backupValue(run.m_backupValue), m_backupReg(run.m_backupReg),
-          m_kickActive(run.m_kickActive)
+          m_kickActive(run.m_kickActive), m_kickFinishCycle(run.m_kickFinishCycle)
     {
     }
 
     // A block runs without cycle checks only while it cannot reach the budget.
     // Counts a block's pairs up front, which is close enough for statistics
     // and keeps a counter update out of every pair.
-    template <uint32_t Margin, uint32_t Pairs>
+    template <uint32_t Margin, uint32_t Pairs, uint32_t FlagWrites = 2u * Pairs>
     PS2_VU_FORCE_INLINE bool fits()
     {
         static_assert(Pairs <= Run::kMaxBlockPairs, "compile_vu_programs.py should have split this block");
+        static_assert(FlagWrites <= 2u * Run::kMaxBlockPairs, "invalid FlagWrites bound");
         if (m_cycle + static_cast<uint64_t>(Margin) >= m_limit)
             return false;
-        // An upper instruction and FSSET or FCSET queue at most two results a pair.
-        if (m_flagTail + 2u * Pairs > m_run.m_flags.data() + Run::kFlagSlots) [[unlikely]]
+        if constexpr (FlagWrites > 0u)
         {
-            const Run::FlagRange range = m_run.makeRoom(m_flagHead, m_flagTail, m_cycle);
-            m_flagHead = range.head;
-            m_flagTail = range.tail;
+            // An upper instruction and FSSET or FCSET queue at most two results a pair.
+            if (m_flagTail + FlagWrites > m_run.m_flags.data() + Run::kFlagSlots) [[unlikely]]
+            {
+                const Run::FlagRange range = m_run.makeRoom(m_flagHead, m_flagTail, m_cycle);
+                m_flagHead = range.head;
+                m_flagTail = range.tail;
+            }
         }
         m_pairs += Pairs;
+        return true;
+    }
+
+    PS2_VU_FORCE_INLINE bool syncBlockKick(uint32_t nextPc)
+    {
+        if (m_cycle >= m_kickFinishCycle) [[unlikely]]
+        {
+            const Run::SyncResult res = m_run.syncKick(m_cycle, nextPc);
+            m_kickActive = res.active;
+            m_kickFinishCycle = res.finishCycle;
+            if (m_run.m_stale)
+                return staleBefore(nextPc);
+        }
         return true;
     }
 
     PS2_VU_FORCE_INLINE bool taken() const { return m_taken; }
     PS2_VU_FORCE_INLINE uint32_t jumpTarget() const { return m_jumpTarget; }
 
+    // Returns true if pair Index writing a VI register needs to record m_viReady[viReg].
+    template <const auto &Code, uint32_t Index>
+    static constexpr bool needsViReadyWrite()
+    {
+        const auto decodeAt = [](uint32_t index) {
+            const uint64_t word = Code.words[index];
+            return Access::decode(static_cast<uint32_t>(word), static_cast<uint32_t>(word >> 32u));
+        };
+        const auto current = decodeAt(Index);
+        const uint8_t viReg = viWritten(current.lowerUsage);
+        if (viReg == 0u)
+            return false;
+        const uint32_t latency = viWriteLatency(current.lowerUsage);
+        if (latency > 1u || Index < kMaxWriteLatency - 1u)
+            return true;
+        for (uint32_t back = 1u; back < kMaxWriteLatency; ++back)
+        {
+            const auto earlier = decodeAt(Index - back);
+            if (viWritten(earlier.lowerUsage) == viReg && viWriteLatency(earlier.lowerUsage) > 1u)
+                return true;
+        }
+        return false;
+    }
+
+    // Returns true if pair Index writing a VF register must update m_vfReady.
+    template <const auto &Code, uint32_t Index, bool IsUpper, bool DeferKick>
+    static constexpr bool needsVfReadyWrite()
+    {
+        const auto decodeAt = [](uint32_t index) {
+            const uint64_t word = Code.words[index];
+            return Access::decode(static_cast<uint32_t>(word), static_cast<uint32_t>(word >> 32u));
+        };
+        const auto current = decodeAt(Index);
+        uint8_t reg = 0u;
+        uint8_t lanes = 0u;
+        uint32_t latency = 0u;
+        if constexpr (IsUpper)
+        {
+            reg = current.upperUsage.vfWrite.reg;
+            lanes = current.upperUsage.vfWrite.lanes;
+            latency = vfWriteLatency(current.upperUsage);
+        }
+        else
+        {
+            reg = current.lowerUsage.vfWrite.reg;
+            lanes = current.lowerUsage.vfWrite.lanes;
+            latency = vfWriteLatency(current.lowerUsage);
+            if (reg == current.upperUsage.vfWrite.reg)
+                return false;
+        }
+        if (reg == 0u || lanes == 0u)
+            return false;
+        if constexpr (!DeferKick)
+            return true;
+        constexpr uint32_t N = static_cast<uint32_t>(std::size(Code.words));
+        if (latency <= 1u)
+        {
+            if (Index < kMaxWriteLatency - 1u)
+                return true;
+            for (uint32_t back = 1u; back < kMaxWriteLatency; ++back)
+            {
+                const auto earlier = decodeAt(Index - back);
+                if (earlier.upperUsage.vfWrite.reg == reg &&
+                    (earlier.upperUsage.vfWrite.lanes & lanes) != 0u &&
+                    vfWriteLatency(earlier.upperUsage) > 1u)
+                    return true;
+                if (earlier.lowerUsage.vfWrite.reg == reg &&
+                    earlier.lowerUsage.vfWrite.reg != earlier.upperUsage.vfWrite.reg &&
+                    (earlier.lowerUsage.vfWrite.lanes & lanes) != 0u &&
+                    vfWriteLatency(earlier.lowerUsage) > 1u)
+                    return true;
+            }
+            return false;
+        }
+        if (Index + latency - 1u >= N)
+            return true;
+        uint8_t remaining = lanes;
+        for (uint32_t fwd = 1u; fwd < latency && remaining != 0u; ++fwd)
+        {
+            const uint64_t word = Code.words[Index + fwd];
+            const uint32_t lo = static_cast<uint32_t>(word);
+            const uint32_t hi = static_cast<uint32_t>(word >> 32u);
+            const auto later = Access::decode(lo, hi);
+            const bool imm = (hi & 0x80000000u) != 0u;
+            const uint32_t op = lo >> 25u;
+            const uint32_t spec = (lo & 3u) | ((lo >> 4u) & 0x7Cu);
+            if (!imm && (later.lowerUsage.pipeline == Access::kXgkick || op == 0x01u || op == 0x05u ||
+                         (op == 0x40u && (lo & 0x3Fu) >= 0x3Cu &&
+                          (spec == 0x35u || spec == 0x37u || spec == 0x3Fu))))
+                return true;
+            for (uint32_t r = 0u; r < later.upperUsage.vfReadCount; ++r)
+                if (later.upperUsage.vfRead[r].reg == reg && (later.upperUsage.vfRead[r].lanes & remaining) != 0u)
+                    return true;
+            for (uint32_t r = 0u; r < later.lowerUsage.vfReadCount; ++r)
+                if (later.lowerUsage.vfRead[r].reg == reg && (later.lowerUsage.vfRead[r].lanes & remaining) != 0u)
+                    return true;
+            if (later.upperUsage.vfWrite.reg == reg)
+                remaining &= static_cast<uint8_t>(~later.upperUsage.vfWrite.lanes);
+            if (later.lowerUsage.vfWrite.reg == reg && later.lowerUsage.vfWrite.reg != later.upperUsage.vfWrite.reg)
+                remaining &= static_cast<uint8_t>(~later.lowerUsage.vfWrite.lanes);
+        }
+        return false;
+    }
+
     // Issue pair Index of a block. NextPc is where the interpreter's PC would
     // stand after it; it only matters if a GIF callback rewrites microcode, in
     // which case this returns false and the routine must return leaveStale().
-    template <const auto &Code, uint32_t Index>
+    template <const auto &Code, uint32_t Index, bool SkipFlags = false, bool DeferKick = false>
     PS2_VU_FORCE_INLINE bool pair(uint32_t nextPc)
     {
         constexpr uint64_t word = Code.words[Index];
         return issue<(Code.pc + Index * 8u) & 0x3FFFu, static_cast<uint32_t>(word), static_cast<uint32_t>(word >> 32u),
-                     settledReads<Code, Index>()>(nextPc);
+                     settledReads<Code, Index>(), (Index > 0u), needsViReadyWrite<Code, Index>(),
+                     SkipFlags, DeferKick,
+                     needsVfReadyWrite<Code, Index, true, DeferKick>(),
+                     needsVfReadyWrite<Code, Index, false, DeferKick>()>(nextPc);
     }
 
     // Return to the driver, which continues with the routine at pc.
@@ -568,6 +754,7 @@ private:
         m_run.m_backupValue = m_backupValue;
         m_run.m_backupReg = m_backupReg;
         m_run.m_kickActive = m_kickActive;
+        m_run.m_kickFinishCycle = m_kickFinishCycle;
     }
 
     // Lane helpers take the mask as a template argument and unfold without
@@ -578,6 +765,13 @@ private:
 #if PS2_VU_PROGRAM_NEON
         if constexpr (Mask == 0xFu)
             return std::max(ready, vmaxvq_u32(vld1q_u32(lanes)));
+#elif PS2_VU_PROGRAM_SSE && (defined(__AVX2__) || defined(__SSE4_1__))
+        if constexpr (Mask == 0xFu) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lanes));
+            const __m128i m1 = _mm_max_epu32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
+            const __m128i m2 = _mm_max_epu32(m1, _mm_shuffle_epi32(m1, _MM_SHUFFLE(1, 0, 3, 2)));
+            return std::max(ready, static_cast<uint32_t>(_mm_cvtsi128_si32(m2)));
+        }
 #endif
         if constexpr ((Mask & 8u) != 0u)
             ready = std::max(ready, lanes[0]);
@@ -593,6 +787,27 @@ private:
     template <uint8_t Mask, class T>
     static PS2_VU_FORCE_INLINE void applyLanes(T *target, const T *value)
     {
+#if PS2_VU_PROGRAM_SSE
+        if constexpr (sizeof(T) == 4u)
+        {
+            if constexpr (Mask == 0xFu)
+            {
+                _mm_storeu_ps(reinterpret_cast<float *>(target),
+                              _mm_loadu_ps(reinterpret_cast<const float *>(value)));
+                return;
+            }
+#if defined(__AVX__) || defined(__SSE4_1__)
+            else if constexpr (Mask != 0u)
+            {
+                _mm_storeu_ps(reinterpret_cast<float *>(target),
+                              _mm_blend_ps(_mm_loadu_ps(reinterpret_cast<const float *>(target)),
+                                           _mm_loadu_ps(reinterpret_cast<const float *>(value)),
+                                           fast::kLanes<Mask>));
+                return;
+            }
+#endif
+        }
+#endif
         if constexpr ((Mask & 8u) != 0u)
             target[0] = value[0];
         if constexpr ((Mask & 4u) != 0u)
@@ -606,8 +821,83 @@ private:
     template <uint8_t Mask>
     static PS2_VU_FORCE_INLINE void setReady(uint32_t *lanes, uint32_t ready)
     {
+#if PS2_VU_PROGRAM_SSE
+        if constexpr (Mask == 0xFu)
+        {
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(lanes), _mm_set1_epi32(static_cast<int32_t>(ready)));
+            return;
+        }
+#if defined(__AVX__) || defined(__SSE4_1__)
+        else if constexpr (Mask != 0u)
+        {
+            _mm_storeu_ps(reinterpret_cast<float *>(lanes),
+                          _mm_blend_ps(_mm_loadu_ps(reinterpret_cast<const float *>(lanes)),
+                                       _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(ready))),
+                                       fast::kLanes<Mask>));
+            return;
+        }
+#endif
+#endif
         const uint32_t value[4] = {ready, ready, ready, ready};
         applyLanes<Mask>(lanes, value);
+    }
+
+    template <uint16_t ViReads>
+    static PS2_VU_FORCE_INLINE uint32_t viReadyOf(const uint32_t *viReady, uint32_t ready)
+    {
+        if constexpr ((ViReads & (1u << 1u)) != 0u) ready = std::max(ready, viReady[1]);
+        if constexpr ((ViReads & (1u << 2u)) != 0u) ready = std::max(ready, viReady[2]);
+        if constexpr ((ViReads & (1u << 3u)) != 0u) ready = std::max(ready, viReady[3]);
+        if constexpr ((ViReads & (1u << 4u)) != 0u) ready = std::max(ready, viReady[4]);
+        if constexpr ((ViReads & (1u << 5u)) != 0u) ready = std::max(ready, viReady[5]);
+        if constexpr ((ViReads & (1u << 6u)) != 0u) ready = std::max(ready, viReady[6]);
+        if constexpr ((ViReads & (1u << 7u)) != 0u) ready = std::max(ready, viReady[7]);
+        if constexpr ((ViReads & (1u << 8u)) != 0u) ready = std::max(ready, viReady[8]);
+        if constexpr ((ViReads & (1u << 9u)) != 0u) ready = std::max(ready, viReady[9]);
+        if constexpr ((ViReads & (1u << 10u)) != 0u) ready = std::max(ready, viReady[10]);
+        if constexpr ((ViReads & (1u << 11u)) != 0u) ready = std::max(ready, viReady[11]);
+        if constexpr ((ViReads & (1u << 12u)) != 0u) ready = std::max(ready, viReady[12]);
+        if constexpr ((ViReads & (1u << 13u)) != 0u) ready = std::max(ready, viReady[13]);
+        if constexpr ((ViReads & (1u << 14u)) != 0u) ready = std::max(ready, viReady[14]);
+        if constexpr ((ViReads & (1u << 15u)) != 0u) ready = std::max(ready, viReady[15]);
+        return ready;
+    }
+
+    static PS2_VU_FORCE_INLINE uint32_t dataAddress(int32_t qword, uint32_t dataMask)
+    {
+        return (static_cast<uint32_t>(qword) * 16u) & dataMask;
+    }
+
+    template <uint8_t Dest>
+    static PS2_VU_FORCE_INLINE void storeMasked(uint8_t *data, uint32_t addr, const uint32_t *words)
+    {
+        if constexpr (Dest == 0xFu)
+        {
+            std::memcpy(data + addr, words, 16u);
+            return;
+        }
+        uint32_t lanes[4];
+        std::memcpy(lanes, data + addr, sizeof(lanes));
+        applyLanes<Dest>(lanes, words);
+        std::memcpy(data + addr, lanes, sizeof(lanes));
+    }
+
+    template <uint8_t Dest>
+    static PS2_VU_FORCE_INLINE void storeVector(uint8_t *data, uint32_t addr, const float *vf)
+    {
+        if constexpr (Dest == 0xFu)
+        {
+            std::memcpy(data + addr, vf, 16u);
+            return;
+        }
+        uint32_t words[4];
+        std::memcpy(words, vf, sizeof(words));
+        storeMasked<Dest>(data, addr, words);
+    }
+
+    static PS2_VU_FORCE_INLINE void broadcastFloat(float *dst, float value)
+    {
+        dst[0] = dst[1] = dst[2] = dst[3] = value;
     }
 
     PS2_VU_FORCE_INLINE uint32_t relative(uint64_t absolute) const
@@ -615,7 +905,11 @@ private:
         return absolute > m_base ? static_cast<uint32_t>(absolute - m_base) : 0u;
     }
 
-    template <uint32_t Pc, uint32_t Lower, uint32_t Upper, uint32_t Settled>
+    template <uint32_t Lower, uint32_t Upper, uint32_t Settled>
+    static constexpr bool pairCanStall();
+
+    template <uint32_t Pc, uint32_t Lower, uint32_t Upper, uint32_t Settled, bool PreKickChecked, bool NeedViReady,
+              bool SkipFlags = false, bool DeferKick = false, bool NeedUpperVfReady = true, bool NeedLowerVfReady = true>
     PS2_VU_FORCE_INLINE bool issue(uint32_t nextPc);
 
     // The latest cycle an operand of the pair becomes ready, ignoring the
@@ -626,11 +920,20 @@ private:
     template <uint32_t Pc, uint32_t Lower, uint32_t Upper>
     PS2_VU_FORCE_INLINE bool stale(uint32_t nextPc);
 
-    template <uint32_t Upper>
+    PS2_VU_FORCE_INLINE bool staleBefore(uint32_t pc)
+    {
+        m_run.m_stalePc = pc;
+        m_run.m_staleBranch = false;
+        m_run.m_staleTarget = pc;
+        m_run.m_staleEnding = false;
+        return false;
+    }
+
+    template <uint32_t Upper, bool SkipFlags = false>
     PS2_VU_FORCE_INLINE void upper(float *value);
 
 #if PS2_VU_PROGRAM_NEON || PS2_VU_PROGRAM_SSE
-    template <uint32_t Upper>
+    template <uint32_t Upper, bool PushFlags = true>
     PS2_VU_FORCE_INLINE bool fastUpper(float *value);
 #endif
 
@@ -689,7 +992,26 @@ private:
     uint32_t m_backupReg;
     bool m_taken = false;
     bool m_kickActive;
+    uint32_t m_kickFinishCycle;
 };
+
+template <uint32_t Lower, uint32_t Upper, uint32_t Settled>
+constexpr bool Frame::pairCanStall()
+{
+    constexpr Access::Decoded d = Access::decode(Lower, Upper);
+    if constexpr ((d.upperUsage.vfReadCount > 0u && d.upperUsage.vfRead[0].reg != 0u && (Settled & 1u) == 0u) ||
+                  (d.upperUsage.vfReadCount > 1u && d.upperUsage.vfRead[1].reg != 0u && (Settled & 2u) == 0u) ||
+                  (d.lowerUsage.vfReadCount > 0u && d.lowerUsage.vfRead[0].reg != 0u && (Settled & 4u) == 0u) ||
+                  (d.lowerUsage.vfReadCount > 1u && d.lowerUsage.vfRead[1].reg != 0u && (Settled & 8u) == 0u))
+        return true;
+    constexpr uint16_t viReads = (d.upperUsage.viRead | d.lowerUsage.viRead) & 0xFFFEu & ~(Settled >> 4u);
+    if constexpr (viReads != 0u)
+        return true;
+    constexpr auto lower = d.lowerUsage;
+    if constexpr (lower.pipeline == Access::kFdiv || lower.waitQ || lower.waitP || lower.pipeline == Access::kEfu)
+        return true;
+    return false;
+}
 
 template <uint32_t Lower, uint32_t Upper, uint32_t Settled>
 PS2_VU_FORCE_INLINE uint32_t Frame::pairReady() const
@@ -706,9 +1028,8 @@ PS2_VU_FORCE_INLINE uint32_t Frame::pairReady() const
     if constexpr (d.lowerUsage.vfReadCount > 1u && d.lowerUsage.vfRead[1].reg != 0u && (Settled & 8u) == 0u)
         ready = readyOf<d.lowerUsage.vfRead[1].lanes>(vfReady[d.lowerUsage.vfRead[1].reg].data(), ready);
     constexpr uint16_t viReads = (d.upperUsage.viRead | d.lowerUsage.viRead) & 0xFFFEu & ~(Settled >> 4u);
-    [&]<size_t... Reg>(std::index_sequence<Reg...>) PS2_VU_INLINE_LAMBDA {
-        ((((viReads >> Reg) & 1u) != 0u ? (ready = std::max(ready, m_run.m_viReady[Reg])) : 0u), ...);
-    }(std::make_index_sequence<16>{});
+    if constexpr (viReads != 0u)
+        ready = viReadyOf<viReads>(m_run.m_viReady.data(), ready);
     constexpr auto lower = d.lowerUsage;
     if constexpr (lower.pipeline == Access::kFdiv || lower.waitQ)
     {
@@ -729,7 +1050,8 @@ PS2_VU_FORCE_INLINE uint32_t Frame::pairReady() const
     return ready;
 }
 
-template <uint32_t Pc, uint32_t Lower, uint32_t Upper, uint32_t Settled>
+template <uint32_t Pc, uint32_t Lower, uint32_t Upper, uint32_t Settled, bool PreKickChecked, bool NeedViReady,
+          bool SkipFlags, bool DeferKick, bool NeedUpperVfReady, bool NeedLowerVfReady>
 PS2_VU_FORCE_INLINE bool Frame::issue(uint32_t nextPc)
 {
     static constexpr Access::Decoded decoded = Access::decode(Lower, Upper);
@@ -741,19 +1063,62 @@ PS2_VU_FORCE_INLINE bool Frame::issue(uint32_t nextPc)
                   "settledReads assumes no register write takes longer than kMaxWriteLatency");
     constexpr bool immediate = (Upper & 0x80000000u) != 0u;
     constexpr bool kick = !immediate && decoded.lowerUsage.pipeline == Access::kXgkick;
+    constexpr uint32_t lowerOp = Lower >> 25u;
+    constexpr uint32_t lowerSpecial = (Lower & 3u) | ((Lower >> 4u) & 0x7Cu);
+    constexpr bool storesData =
+        !immediate && (lowerOp == 0x01u || lowerOp == 0x05u ||
+                       (lowerOp == 0x40u && (lowerSpecial == 0x35u || lowerSpecial == 0x37u || lowerSpecial == 0x3Fu)));
+    constexpr bool canStall = pairCanStall<Lower, Upper, Settled>();
 
-    // While PATH1 is busy every stalled cycle feeds it; XGKICK waits for it.
-    // Only the last step depends on the clock, which keeps its chain short.
-    const uint32_t ready = pairReady<Lower, Upper, Settled>();
-    const bool kicking = m_kickActive;
-    if (kicking) [[unlikely]]
+    // Only stall when XGKICK waits for an active kick, when a store needs to
+    // flush elapsed PATH1 reads first, or when a tag/EOP boundary is crossed.
+    if constexpr (kick)
     {
-        const Run::Clock clock = m_run.stall(m_cycle, ready, Pc, kick);
-        m_cycle = clock.cycle;
-        m_kickActive = clock.kicking;
+        const uint32_t ready = canStall ? pairReady<Lower, Upper, Settled>() : 0u;
+        if (m_kickActive) [[unlikely]]
+        {
+            const Run::Clock clock = m_run.finishKick(m_cycle, ready, m_kickFinishCycle, Pc);
+            m_cycle = clock.cycle;
+            m_kickFinishCycle = clock.finishCycle;
+            m_kickActive = clock.kicking;
+            if (m_run.m_stale)
+                return staleBefore(Pc);
+        }
+        else if constexpr (canStall)
+        {
+            m_cycle = std::max(m_cycle, ready);
+        }
     }
     else
-        m_cycle = std::max(m_cycle, ready);
+    {
+        if constexpr (canStall)
+            m_cycle = std::max(m_cycle, pairReady<Lower, Upper, Settled>());
+        if constexpr (DeferKick)
+        {
+            if constexpr (storesData)
+            {
+                if (m_kickActive) [[unlikely]]
+                {
+                    const Run::SyncResult res = m_run.syncKick(m_cycle, Pc);
+                    m_kickActive = res.active;
+                    m_kickFinishCycle = res.finishCycle;
+                    if (m_run.m_stale)
+                        return staleBefore(Pc);
+                }
+            }
+        }
+        else if constexpr (storesData || !PreKickChecked || canStall)
+        {
+            if ((storesData && m_kickActive) || m_cycle >= m_kickFinishCycle) [[unlikely]]
+            {
+                const Run::SyncResult res = m_run.syncKick(m_cycle, Pc);
+                m_kickActive = res.active;
+                m_kickFinishCycle = res.finishCycle;
+                if (m_run.m_stale)
+                    return staleBefore(Pc);
+            }
+        }
+    }
 
     // Both halves read the state from before the pair; results land after.
     constexpr uint8_t upperReg = decoded.upperUsage.vfWrite.reg;
@@ -765,7 +1130,7 @@ PS2_VU_FORCE_INLINE bool Frame::issue(uint32_t nextPc)
         if constexpr (upperReadsQ(Upper))
             if (qDue())
                 commitQ();
-        upper<Upper>(upperValue);
+        upper<Upper, SkipFlags>(upperValue);
     }
 
     float lowerValue[4];
@@ -786,27 +1151,36 @@ PS2_VU_FORCE_INLINE bool Frame::issue(uint32_t nextPc)
 
     if constexpr (lowerReg != 0u && lowerReg != upperReg)
     {
-        constexpr uint32_t latency = decoded.lowerUsage.vfLatency != 0u ? decoded.lowerUsage.vfLatency
-                                                                        : decoded.lowerUsage.latency;
         applyLanes<lowerLanes>(m_state.vf[lowerReg], lowerValue);
-        setReady<lowerLanes>(m_run.m_vfReady[lowerReg].data(), m_cycle + latency);
+        if constexpr (NeedLowerVfReady)
+        {
+            constexpr uint32_t latency = decoded.lowerUsage.vfLatency != 0u ? decoded.lowerUsage.vfLatency
+                                                                            : decoded.lowerUsage.latency;
+            setReady<lowerLanes>(m_run.m_vfReady[lowerReg].data(), m_cycle + latency);
+        }
     }
     if constexpr (upperReg != 0u)
     {
-        constexpr uint32_t latency = decoded.upperUsage.vfLatency != 0u ? decoded.upperUsage.vfLatency
-                                                                        : decoded.upperUsage.latency;
         applyLanes<upperLanes>(m_state.vf[upperReg], upperValue);
-        setReady<upperLanes>(m_run.m_vfReady[upperReg].data(), m_cycle + latency);
+        if constexpr (NeedUpperVfReady)
+        {
+            constexpr uint32_t latency = decoded.upperUsage.vfLatency != 0u ? decoded.upperUsage.vfLatency
+                                                                            : decoded.upperUsage.latency;
+            setReady<upperLanes>(m_run.m_vfReady[upperReg].data(), m_cycle + latency);
+        }
     }
     if constexpr (accLanes != 0u)
         applyLanes<accLanes>(m_state.acc, upperValue);
     if constexpr (viReg != 0u)
     {
-        constexpr uint32_t latency = decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency
-                                                                        : decoded.lowerUsage.latency;
         const int32_t old = m_state.vi[viReg];
         m_state.vi[viReg] = static_cast<int16_t>(viValue);
-        m_run.m_viReady[viReg] = m_cycle + latency;
+        if constexpr (NeedViReady)
+        {
+            constexpr uint32_t latency = decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency
+                                                                            : decoded.lowerUsage.latency;
+            m_run.m_viReady[viReg] = m_cycle + latency;
+        }
         // A conditional branch right after reads the value from before this write.
         if constexpr (decoded.lowerUsage.delaysNextBranchRead)
         {
@@ -820,12 +1194,16 @@ PS2_VU_FORCE_INLINE bool Frame::issue(uint32_t nextPc)
         m_backupReg = 0u;
 
     ++m_cycle;
-    if (kicking || m_kickActive) [[unlikely]]
+    if constexpr (!DeferKick)
     {
-        if (m_kickActive)
-            m_kickActive = m_run.progressKick(m_cycle, nextPc);
-        if (m_run.m_stale)
-            return stale<Pc, Lower, Upper>(nextPc);
+        if (m_cycle >= m_kickFinishCycle) [[unlikely]]
+        {
+            const Run::SyncResult res = m_run.syncKick(m_cycle, nextPc);
+            m_kickActive = res.active;
+            m_kickFinishCycle = res.finishCycle;
+            if (m_run.m_stale)
+                return stale<Pc, Lower, Upper>(nextPc);
+        }
     }
     return true;
 }
@@ -842,12 +1220,12 @@ PS2_VU_FORCE_INLINE bool Frame::stale(uint32_t nextPc)
     m_run.m_stalePc = nextPc;
     m_run.m_staleBranch = branch && m_taken;
     m_run.m_staleTarget = (op == 0x24u || op == 0x25u) ? m_jumpTarget
-                                                       : ((Pc + 8u + static_cast<uint32_t>(imm11 * 8)) & 0x3FFFu);
+                                                       : ((Pc + 8u + static_cast<uint32_t>(imm11 * 8)) & m_run.m_pcMask);
     m_run.m_staleEnding = (Upper & 0x40000000u) != 0u;
     return false;
 }
 
-template <uint32_t Upper>
+template <uint32_t Upper, bool SkipFlags>
 PS2_VU_FORCE_INLINE void Frame::upper(float *value)
 {
     if constexpr (!upperPublishesFlags(Upper))
@@ -861,15 +1239,29 @@ PS2_VU_FORCE_INLINE void Frame::upper(float *value)
     }
     else
     {
-#if PS2_VU_PROGRAM_NEON || PS2_VU_PROGRAM_SSE
-        if (fastUpper<Upper>(value))
+#if PS2_VU_PROGRAM_SSE
+        if constexpr (SkipFlags)
+        {
+            if (!fastUpper<Upper, false>(value))
+            {
+                // The block reserved no flag slots for this result: keep the exact value
+                // and drop the flags it would publish.
+                Run::PendingFlags discarded;
+                m_run.exactUpper(Upper, m_cycle, &discarded);
+                std::memcpy(value, m_run.m_upper.value, sizeof(m_run.m_upper.value));
+            }
             return;
+        }
+        else
 #endif
-        m_run.exactUpper(Upper);
-        const UpperSink &exact = m_run.m_upper;
-        std::memcpy(value, exact.value, sizeof(exact.value));
-        if (exact.hasFmac)
-            pushFlags(3u, exact.mac, spreadStatus(exact.sticky));
+        {
+#if PS2_VU_PROGRAM_NEON || PS2_VU_PROGRAM_SSE
+            if (fastUpper<Upper>(value))
+                return;
+#endif
+        }
+        m_flagTail = m_run.exactUpper(Upper, m_cycle, m_flagTail);
+        std::memcpy(value, m_run.m_upper.value, sizeof(m_run.m_upper.value));
     }
 }
 
@@ -934,6 +1326,95 @@ PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
         constexpr bool max = code <= 0x13u || code == 0x1Du || code == 0x2Bu;
         const uint32x4_t pick = max ? vcgtq_f32(left, right) : vcltq_f32(left, right);
         vst1q_f32(value, vbslq_f32(pick, left, right));
+    }
+    return 0u;
+}
+#elif PS2_VU_PROGRAM_SSE
+// SSE2/AVX2 upper instructions without FMAC flags, matching plainUpper's
+// normalized operands and exact overflow/truncation/CLIP semantics.
+template <uint32_t Upper>
+PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
+{
+    constexpr uint32_t code = upperCode(Upper);
+    constexpr bool special = (Upper & 0x3Fu) >= 0x3Cu;
+    constexpr uint8_t fs = static_cast<uint8_t>((Upper >> 11u) & 31u);
+    constexpr uint8_t ft = static_cast<uint8_t>((Upper >> 16u) & 31u);
+    if constexpr (special && code >= 0x10u && code <= 0x13u) // ITOF0, ITOF4, ITOF12, ITOF15
+    {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(m_state.vf[fs]));
+        __m128 res = _mm_cvtepi32_ps(raw);
+        if constexpr (code != 0x10u)
+        {
+            constexpr float invScale = (code == 0x11u) ? (1.0f / 16.0f)
+                                     : (code == 0x12u) ? (1.0f / 4096.0f)
+                                                       : (1.0f / 32768.0f);
+            res = _mm_mul_ps(res, _mm_set1_ps(invScale));
+        }
+        _mm_storeu_ps(value, res);
+    }
+    else if constexpr (special && code >= 0x14u && code <= 0x17u) // FTOI0, FTOI4, FTOI12, FTOI15
+    {
+        constexpr float scale = (code == 0x14u) ? 1.0f
+                              : (code == 0x15u) ? 16.0f
+                              : (code == 0x16u) ? 4096.0f
+                                                : 32768.0f;
+        const __m128 norm = fast::normalizeOperands(_mm_loadu_ps(m_state.vf[fs]));
+        const __m128 scaled = (code == 0x14u) ? norm : _mm_mul_ps(norm, _mm_set1_ps(scale));
+        const __m128i absBits = _mm_and_si128(_mm_castps_si128(scaled), _mm_set1_epi32(0x7FFFFFFF));
+        const __m128i inRange = _mm_cmplt_epi32(absBits, _mm_set1_epi32(0x4F000000));
+        if (_mm_movemask_ps(_mm_castsi128_ps(inRange)) == 0xF) [[likely]]
+        {
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(value), _mm_cvttps_epi32(scaled));
+        }
+        else
+        {
+            const float *source = m_state.vf[fs];
+            for (uint32_t laneIdx = 0u; laneIdx < 4u; ++laneIdx)
+            {
+                const int32_t bits = ps2_vu_detail::upper::floatToInt(
+                    ps2_vu_detail::upper::normalizeOperand(source[laneIdx]), scale);
+                std::memcpy(&value[laneIdx], &bits, sizeof(bits));
+            }
+        }
+    }
+    else if constexpr (special && code == 0x1Du) // ABS
+    {
+        const __m128 norm = fast::normalizeOperands(_mm_loadu_ps(m_state.vf[fs]));
+        _mm_storeu_ps(value, _mm_and_ps(norm, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))));
+    }
+    else if constexpr (special && code == 0x1Fu) // CLIP, on the raw bit patterns
+    {
+        uint32_t w;
+        std::memcpy(&w, &m_state.vf[ft][3], sizeof(w));
+        const int32_t limit = (w & 0x7F800000u) != 0u ? static_cast<int32_t>(w & 0x7FFFFFFFu) : 0x007FFFFF;
+        const __m128i bits = _mm_loadu_si128(reinterpret_cast<const __m128i *>(m_state.vf[fs]));
+        const __m128i bound = _mm_set1_epi32(limit);
+        const __m128i negBits = _mm_xor_si128(bits, _mm_set1_epi32(std::numeric_limits<int32_t>::min()));
+        const uint32_t aboveMask = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(bits, bound)))) & 0x7u;
+        const uint32_t belowMask = static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(negBits, bound)))) & 0x7u;
+        static constexpr uint8_t kAboveLut[8] = {0x00u, 0x01u, 0x04u, 0x05u, 0x10u, 0x11u, 0x14u, 0x15u};
+        static constexpr uint8_t kBelowLut[8] = {0x00u, 0x02u, 0x08u, 0x0Au, 0x20u, 0x22u, 0x28u, 0x2Au};
+        return static_cast<uint32_t>(kAboveLut[aboveMask] | kBelowLut[belowMask]);
+    }
+    else // MAX and MINI with a broadcast, I or a whole vector
+    {
+        static_assert(!special, "unexpected upper instruction without FMAC flags");
+        const __m128 left = fast::normalizeOperands(_mm_loadu_ps(m_state.vf[fs]));
+        __m128 right;
+        if constexpr (code <= 0x17u)
+            right = _mm_set1_ps(m_state.vf[ft][code & 3u]);
+        else if constexpr (code == 0x1Du || code == 0x1Fu)
+            right = _mm_set1_ps(m_state.i);
+        else
+            right = _mm_loadu_ps(m_state.vf[ft]);
+        right = fast::normalizeOperands(right);
+        constexpr bool max = code <= 0x13u || code == 0x1Du || code == 0x2Bu;
+        const __m128 pick = max ? _mm_cmpgt_ps(left, right) : _mm_cmplt_ps(left, right);
+#if defined(__AVX__) || defined(__SSE4_1__)
+        _mm_storeu_ps(value, _mm_blendv_ps(right, left, pick));
+#else
+        _mm_storeu_ps(value, _mm_or_ps(_mm_and_ps(pick, left), _mm_andnot_ps(pick, right)));
+#endif
     }
     return 0u;
 }
@@ -1014,7 +1495,7 @@ PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
 // computeUpper's vector cases with the same range checks, but with the flags
 // built straight into the MAC layout. Results the checks do not clear take
 // the exact path.
-template <uint32_t Upper>
+template <uint32_t Upper, bool PushFlags>
 PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
 {
     constexpr uint32_t code = upperCode(Upper);
@@ -1088,7 +1569,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
                 return false;
             vst1q_f32(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
                 pushFlags(3u, fast::layout<dest>(zero, fast::negative(bits), vdupq_n_u32(0u)), 0u);
             return true;
         }
@@ -1114,7 +1595,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
                 return false;
             vst1q_f32(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
             {
                 // The accepted exponent bound excludes product overflow. A tiny
                 // product is exact zero only when one multiplicand is zero.
@@ -1130,12 +1611,12 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
 #else
     else
     {
-        // The same steps. Every integer compare here is on values below 2^31,
-        // which SSE2's signed compares handle.
-        using fast::flushDenormals;
+        // On x86-64, VU1Interpreter::run() sets MXCSR DAZ (0x0040), flushing denormal
+        // operands to signed zero in hardware. Keep flushDenormals only under ARM sse2neon.
         const __m128i magnitudeMask = _mm_set1_epi32(0x7FFFFFFF);
+        const __m128i exponentMask = _mm_set1_epi32(0x7F800000);
         const __m128i none = _mm_setzero_si128();
-        __m128 left = flushDenormals(_mm_loadu_ps(m_state.vf[fs]));
+        __m128 left = _mm_loadu_ps(m_state.vf[fs]);
         __m128 right;
         if constexpr (code <= 0xFu || (code >= 0x18u && code <= 0x1Bu))
             right = _mm_set1_ps(m_state.vf[ft][code & 3u]);
@@ -1145,7 +1626,10 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             right = _mm_set1_ps(m_state.i);
         else
             right = _mm_loadu_ps(m_state.vf[ft]);
-        right = flushDenormals(right);
+#if defined(__aarch64__)
+        left = fast::flushDenormals(left);
+        right = fast::flushDenormals(right);
+#endif
         if constexpr (cross)
         {
             left = _mm_shuffle_ps(left, left, _MM_SHUFFLE(3, 0, 2, 1));
@@ -1164,8 +1648,13 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             else
                 result = _mm_mul_ps(left, right);
             const __m128i magnitude = _mm_and_si128(_mm_castps_si128(result), magnitudeMask);
+#if defined(__aarch64__)
             const __m128i leftZero = _mm_cmpeq_epi32(_mm_and_si128(leftBits, magnitudeMask), none);
             const __m128i rightZero = _mm_cmpeq_epi32(_mm_and_si128(rightBits, magnitudeMask), none);
+#else
+            const __m128i leftZero = _mm_cmpeq_epi32(_mm_and_si128(leftBits, exponentMask), none);
+            const __m128i rightZero = _mm_cmpeq_epi32(_mm_and_si128(rightBits, exponentMask), none);
+#endif
             __m128i exactZero;
             if constexpr (simpleMul)
                 exactZero = _mm_or_si128(leftZero, rightZero);
@@ -1182,7 +1671,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
                 return false;
             _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
                 pushFlags(3u, fast::layout<dest>(fast::mask(zero), _mm_movemask_ps(result), 0), 0u);
             return true;
         }
@@ -1208,12 +1697,15 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
                 return false;
             _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
             {
                 const __m128i product = _mm_and_si128(_mm_castps_si128(_mm_mul_ps(left, right)), magnitudeMask);
                 const __m128i tiny = _mm_cmplt_epi32(product, _mm_set1_epi32(0x00800000));
-                const uint32_t conditions = fast::layout<dest>(fast::mask(tiny), _mm_movemask_ps(_mm_xor_ps(left, right)),
-                                                               fast::mask(_mm_andnot_si128(zeroProduct, tiny)));
+                const int tinyMask = fast::mask(tiny) & fast::kLanes<dest>;
+                const int prodSignMask = _mm_movemask_ps(_mm_xor_ps(left, right)) & fast::kLanes<dest>;
+                const int underflowMask = fast::mask(_mm_andnot_si128(zeroProduct, tiny)) & fast::kLanes<dest>;
+                const uint32_t conditions =
+                    static_cast<uint32_t>(tinyMask | (prodSignMask << 4) | (underflowMask << 8));
                 pushFlags(3u, fast::layout<dest>(fast::mask(zero), _mm_movemask_ps(result), 0), conditions);
             }
             return true;
@@ -1233,44 +1725,28 @@ PS2_VU_FORCE_INLINE void Frame::lower(float *vfResult, int32_t &viResult)
     constexpr uint8_t viT = vfT & 15u;
     constexpr uint8_t viS = vfS & 15u;
     constexpr int32_t imm11 = static_cast<int32_t>(Lower << 21u) >> 21;
-    constexpr uint32_t pcMask = 0x3FFFu;
-    constexpr uint32_t relativeTarget = (Pc + 8u + static_cast<uint32_t>(imm11 * 8)) & pcMask;
-    const auto address = [](int32_t qword) PS2_VU_INLINE_LAMBDA {
-        return (static_cast<uint32_t>(qword) * 16u) & 0x3FF0u;
-    };
-    const auto store = [&](uint32_t addr, const uint32_t *words) PS2_VU_INLINE_LAMBDA {
-        uint32_t lanes[4];
-        std::memcpy(lanes, m_data + addr, sizeof(lanes));
-        applyLanes<dest>(lanes, words);
-        std::memcpy(m_data + addr, lanes, sizeof(lanes));
-    };
-    const auto storeVector = [&](uint32_t addr) PS2_VU_INLINE_LAMBDA {
-        uint32_t words[4];
-        std::memcpy(words, m_state.vf[vfS], sizeof(words));
-        store(addr, words);
-    };
+    const uint32_t pcMask = m_run.m_pcMask;
+    const uint32_t relativeTarget = (Pc + 8u + static_cast<uint32_t>(imm11 * 8)) & pcMask;
+    const uint32_t dataMask = m_run.m_dataMask;
     constexpr uint32_t integerLane = (dest & 8u) ? 0u : (dest & 4u) ? 1u : (dest & 2u) ? 2u : 3u;
-    const auto broadcast = [&](float value) PS2_VU_INLINE_LAMBDA {
-        vfResult[0] = vfResult[1] = vfResult[2] = vfResult[3] = value;
-    };
 
     if constexpr (Lower == 0u || Lower == 0x8000033Cu)
         return;
     else if constexpr (opcode == 0x00u) // LQ
-        std::memcpy(vfResult, m_data + address(m_state.vi[viS] + imm11), 16u);
+        std::memcpy(vfResult, m_data + dataAddress(m_state.vi[viS] + imm11, dataMask), 16u);
     else if constexpr (opcode == 0x01u) // SQ
-        storeVector(address(m_state.vi[viT] + imm11));
+        storeVector<dest>(m_data, dataAddress(m_state.vi[viT] + imm11, dataMask), m_state.vf[vfS]);
     else if constexpr (opcode == 0x04u) // ILW
     {
         uint32_t value;
-        std::memcpy(&value, m_data + address(m_state.vi[viS] + imm11) + integerLane * 4u, 4u);
+        std::memcpy(&value, m_data + dataAddress(m_state.vi[viS] + imm11, dataMask) + integerLane * 4u, 4u);
         viResult = static_cast<int16_t>(value & 0xFFFFu);
     }
     else if constexpr (opcode == 0x05u) // ISW
     {
         const uint32_t value = static_cast<uint16_t>(m_state.vi[viT] & 0xFFFF);
         const uint32_t words[4] = {value, value, value, value};
-        store(address(m_state.vi[viS] + imm11), words);
+        storeMasked<dest>(m_data, dataAddress(m_state.vi[viS] + imm11, dataMask), words);
     }
     else if constexpr (opcode == 0x08u || opcode == 0x09u) // IADDIU, ISUBIU
     {
@@ -1402,25 +1878,25 @@ PS2_VU_FORCE_INLINE void Frame::lower(float *vfResult, int32_t &viResult)
         }
         else if constexpr (special == 0x34u) // LQI
         {
-            std::memcpy(vfResult, m_data + address(static_cast<uint16_t>(m_state.vi[viS])), 16u);
+            std::memcpy(vfResult, m_data + dataAddress(static_cast<uint16_t>(m_state.vi[viS]), dataMask), 16u);
             viResult = static_cast<int16_t>(m_state.vi[viS] + 1);
         }
         else if constexpr (special == 0x35u) // SQI
         {
-            storeVector(address(static_cast<uint16_t>(m_state.vi[viT])));
+            storeVector<dest>(m_data, dataAddress(static_cast<uint16_t>(m_state.vi[viT]), dataMask), m_state.vf[vfS]);
             viResult = static_cast<int16_t>(m_state.vi[viT] + 1);
         }
         else if constexpr (special == 0x36u) // LQD
         {
             const int32_t value = viS != 0u ? static_cast<int16_t>(m_state.vi[viS] - 1) : 0;
             viResult = value;
-            std::memcpy(vfResult, m_data + address(static_cast<uint16_t>(value)), 16u);
+            std::memcpy(vfResult, m_data + dataAddress(static_cast<uint16_t>(value), dataMask), 16u);
         }
         else if constexpr (special == 0x37u) // SQD
         {
             const int32_t value = viT != 0u ? static_cast<int16_t>(m_state.vi[viT] - 1) : 0;
             viResult = value;
-            storeVector(address(static_cast<uint16_t>(value)));
+            storeVector<dest>(m_data, dataAddress(static_cast<uint16_t>(value), dataMask), m_state.vf[vfS]);
         }
         else if constexpr (special == 0x38u || special == 0x39u || special == 0x3Au) // DIV, SQRT, RSQRT
         {
@@ -1485,24 +1961,24 @@ PS2_VU_FORCE_INLINE void Frame::lower(float *vfResult, int32_t &viResult)
             const int32_t value = static_cast<int16_t>(m_state.vi[viS] & 0xFFFF);
             float bits;
             std::memcpy(&bits, &value, 4u);
-            broadcast(bits);
+            broadcastFloat(vfResult, bits);
         }
         else if constexpr (special == 0x3Eu) // ILWR
         {
             uint32_t value;
-            std::memcpy(&value, m_data + address(static_cast<uint16_t>(m_state.vi[viS])) + integerLane * 4u, 4u);
+            std::memcpy(&value, m_data + dataAddress(static_cast<uint16_t>(m_state.vi[viS]), dataMask) + integerLane * 4u, 4u);
             viResult = static_cast<int16_t>(value & 0xFFFFu);
         }
         else if constexpr (special == 0x3Fu) // ISWR
         {
             const uint32_t value = static_cast<uint16_t>(m_state.vi[viT] & 0xFFFF);
             const uint32_t words[4] = {value, value, value, value};
-            store(address(static_cast<uint16_t>(m_state.vi[viS])), words);
+            storeMasked<dest>(m_data, dataAddress(static_cast<uint16_t>(m_state.vi[viS]), dataMask), words);
         }
         else if constexpr (special == 0x64u) // MFP
         {
             commitP();
-            broadcast(m_state.p);
+            broadcastFloat(vfResult, m_state.p);
         }
         else if constexpr (special == 0x68u) // XTOP
             viResult = static_cast<int32_t>(m_state.top & 0x3FFu);
@@ -1513,6 +1989,15 @@ PS2_VU_FORCE_INLINE void Frame::lower(float *vfResult, int32_t &viResult)
             syncClock();
             Access::startXgkick(m_run.m_vu, static_cast<uint16_t>(m_state.vi[viS]));
             m_kickActive = Access::xgkickActive(m_run.m_vu);
+            if (m_kickActive)
+            {
+                m_run.m_kickCycle = m_cycle;
+                m_kickFinishCycle = m_run.computeKickFinishCycle();
+            }
+            else
+            {
+                m_kickFinishCycle = std::numeric_limits<uint32_t>::max();
+            }
         }
         else if constexpr (special >= 0x70u && special <= 0x7Eu && special != 0x77u) // EFU; 0x77 is unassigned
         {

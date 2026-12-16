@@ -604,12 +604,91 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define PS2_PMFHL_SH(hi, lo) _mm_shufflehi_epi16(_mm_shufflelo_epi16(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
 
 // FPU (COP1) operations
+static inline float ps2_fpu_sign_xor_max(float a, float b)
+{
+    uint32_t abits = 0;
+    uint32_t bbits = 0;
+    std::memcpy(&abits, &a, sizeof(abits));
+    std::memcpy(&bbits, &b, sizeof(bbits));
+    const uint32_t outBits = ((abits ^ bbits) & 0x80000000u) | 0x7F7FFFFFu;
+    float out = 0.0f;
+    std::memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
+
+static inline float ps2_fpu_sqrt_s(float a)
+{
+    // R5900 COP1 SQRT.S computes sqrt(|ft|) and never produces Inf/NaN.
+    const float mag = std::fabs(a);
+    if (!std::isfinite(mag))
+    {
+        uint32_t bits = 0x7F7FFFFFu;
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
+    return std::sqrt(mag);
+}
+
+static inline float ps2_fpu_div_s(float a, float b, uint32_t *fcr31)
+{
+    // R5900 COP1 has no Inf/NaN; divide-by-zero and overflow saturate to +-FLT_MAX.
+    if (b == 0.0f)
+    {
+        if (fcr31)
+        {
+            *fcr31 |= 0x100000u; // DZ flag
+        }
+        return ps2_fpu_sign_xor_max(a, b);
+    }
+    const float res = a / b;
+    if (!std::isfinite(res))
+    {
+        return ps2_fpu_sign_xor_max(a, b);
+    }
+    return res;
+}
+
+static inline float ps2_fpu_rsqrt_s(float a, float b, uint32_t *fcr31)
+{
+    if (b == 0.0f)
+    {
+        if (fcr31)
+        {
+            *fcr31 |= 0x100000u; // DZ flag
+        }
+        return ps2_fpu_sign_xor_max(a, b);
+    }
+    const float denom = std::sqrt(std::fabs(b));
+    const float res = (denom > 0.0f) ? (a / denom) : ps2_fpu_sign_xor_max(a, b);
+    if (!std::isfinite(res))
+    {
+        return ps2_fpu_sign_xor_max(a, b);
+    }
+    return res;
+}
+
+static inline int32_t ps2_fpu_cvt_w_s(float a)
+{
+    // R5900 COP1 CVT.W.S always truncates toward zero and saturates to
+    // INT32_MAX / INT32_MIN for magnitudes >= 2^31 (including Inf/NaN).
+    // Check raw IEEE-754 bits so Release /fp:fast builds cannot elide the guard.
+    uint32_t bits = 0;
+    std::memcpy(&bits, &a, sizeof(bits));
+    const uint32_t absBits = bits & 0x7FFFFFFFu;
+    if (absBits >= 0x4F000000u) // |a| >= 2^31, Inf, or NaN
+    {
+        return (bits & 0x80000000u) ? INT32_MIN : INT32_MAX;
+    }
+    return static_cast<int32_t>(a);
+}
+
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
 #define FPU_ADD_S(a, b) ((float)(a) + (float)(b))
 #define FPU_SUB_S(a, b) ((float)(a) - (float)(b))
 #define FPU_MUL_S(a, b) ((float)(a) * (float)(b))
-#define FPU_DIV_S(a, b) ((float)(a) / (float)(b))
-#define FPU_SQRT_S(a) sqrtf((float)(a))
+#define FPU_DIV_S(a, b) ps2_fpu_div_s((float)(a), (float)(b), nullptr)
+#define FPU_SQRT_S(a) ps2_fpu_sqrt_s((float)(a))
 #define FPU_ABS_S(a) fabsf((float)(a))
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))
@@ -618,12 +697,12 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_CEIL_L_S(a) ((int64_t)ceilf((float)(a)))
 #define FPU_FLOOR_L_S(a) ((int64_t)floorf((float)(a)))
 #define FPU_ROUND_W_S(a) ((int32_t)nearbyintf((float)(a)))
-#define FPU_TRUNC_W_S(a) ((int32_t)(float)(a))
+#define FPU_TRUNC_W_S(a) ps2_fpu_cvt_w_s((float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+#define FPU_CVT_W_S(a) ps2_fpu_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))

@@ -380,6 +380,11 @@ public:
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+
+    // Hot-path variant of hasFunction() + lookupFunction(): resolves the slot
+    // once, never records dispatch history and never logs. Returns nullptr when
+    // the guest PC has no exact recompiled function.
+    RecompiledFunction lookupFunctionOrNull(uint32_t address);
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,

@@ -4,11 +4,14 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace ps2_stubs
 {
+    // Reads size bytes at offsetBytes of path into dst. Returns 0 on success.
+    using CdHostReader = std::function<int32_t(const std::filesystem::path &, uint64_t, uint8_t *, size_t)>;
 
     struct CdDebugFileEntry
     {
@@ -81,4 +84,11 @@ namespace ps2_stubs
     void sceCdStStop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceCdSyncS(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceCdTrayReq(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+
+    // Waits for the in-flight CD read to finish and drops its completion.
+    // Call before the EE scheduler is destroyed.
+    void cdDriveQuiesce();
+    // Tests only: replaces the host reader so a test can hold a read open
+    // deterministically. An empty function restores the default reader.
+    void setCdHostReaderForTests(CdHostReader reader);
 }

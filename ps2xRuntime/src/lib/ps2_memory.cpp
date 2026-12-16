@@ -4,12 +4,37 @@
 #include "ps2_log.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
 #include <vector>
+
+extern std::atomic<bool> g_gsFrontendTiming;
+std::atomic<uint64_t> g_eeDmaChainCalls{0};
+std::atomic<uint64_t> g_eeDmaChainNanos{0};
+std::atomic<uint64_t> g_gifSubmitDirectCalls{0};
+std::atomic<uint64_t> g_gifSubmitQueuedCalls{0};
+std::atomic<int32_t> g_ps2CuedEeTimerCount{0};
+
+extern std::atomic<bool> g_ps2Vu1StageAsync;
+extern std::atomic<uint64_t> g_ps2GifNextSeq;
+extern std::atomic<uint64_t> g_ps2GifMaxDrainSeq;
+extern std::mutex g_ps2Path3MaskMutex;
+extern thread_local uint64_t t_ps2Vu1GifSeq;
+extern thread_local bool t_ps2Vu1DirectGif;
+extern void ps2FlushVu1AndGif(bool syncStopBits = true);
+extern std::vector<uint8_t> ps2AcquireVif1Buffer();
+extern bool ps2EnqueueVif1Packet(const PS2Memory *memory, std::vector<uint8_t> &&data);
+extern bool ps2EnqueueVif1Bytes(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes);
+
+namespace
+{
+    thread_local std::vector<uint8_t> t_freeChainBuf;
+}
 
 namespace
 {
@@ -247,6 +272,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    resetEeTimers();
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -327,11 +353,13 @@ bool PS2Memory::initialize(size_t ramSize)
         std::lock_guard<std::mutex> lock(m_completedDmacMutex);
         m_completedDmacCauses.clear();
     }
+    ps2FlushVu1AndGif();
     m_codeRegions.clear();
     m_path3Masked = false;
     m_path3MaskedFifo.clear();
     m_vif1PendingPath2ImageQwc = 0u;
     m_vif1PendingPath2DirectHl = false;
+    m_ioRegisters.reserve(256u);
     resetEeTimers();
 
     try
@@ -402,6 +430,10 @@ bool PS2Memory::initialize(size_t ramSize)
 
 void PS2Memory::resetEeTimers() noexcept
 {
+    if (m_anyEeTimerCued)
+    {
+        g_ps2CuedEeTimerCount.fetch_sub(1, std::memory_order_relaxed);
+    }
     m_eeTimers = {};
     m_anyEeTimerCued = false;
 }
@@ -410,14 +442,20 @@ void PS2Memory::refreshEeTimersCued() noexcept
 {
     // Write path only: advanceEeTimers is the hot side and just reads the
     // flag.
-    m_anyEeTimerCued = false;
+    const bool wasCued = m_anyEeTimerCued;
+    bool nowCued = false;
     for (const EeTimer &timer : m_eeTimers)
     {
         if ((timer.mode & kEeTimerModeCue) != 0u)
         {
-            m_anyEeTimerCued = true;
-            return;
+            nowCued = true;
+            break;
         }
+    }
+    m_anyEeTimerCued = nowCued;
+    if (nowCued != wasCued)
+    {
+        g_ps2CuedEeTimerCount.fetch_add(nowCued ? 1 : -1, std::memory_order_relaxed);
     }
 }
 
@@ -462,8 +500,16 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
                 timer.clockRemainder = scaled;
                 continue;
             }
-            ticks = scaled / kEeClockHz;
-            timer.clockRemainder = scaled % kEeClockHz;
+            if (scaled < kEeClockHz * 2ull)
+            {
+                ticks = 1u;
+                timer.clockRemainder = scaled - kEeClockHz;
+            }
+            else
+            {
+                ticks = scaled / kEeClockHz;
+                timer.clockRemainder = scaled % kEeClockHz;
+            }
         }
         else
         {
@@ -605,9 +651,17 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     }
     if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
     {
+        if (g_ps2Vu1StageAsync.load(std::memory_order_acquire) && t_ps2Vu1GifSeq == 0u && m_vu1WriteBarrier)
+            m_vu1WriteBarrier(0xFFFFFFFFu);
         return ptr;
     }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (const uint8_t *ptr = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data))
+    {
+        if (g_ps2Vu1StageAsync.load(std::memory_order_acquire) && t_ps2Vu1GifSeq == 0u && m_vu1WriteBarrier)
+            m_vu1WriteBarrier(0xFFFFFFFFu);
+        return ptr;
+    }
+    return nullptr;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -1191,12 +1245,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (regOff == 0x70u || regOff == 0x90u)
+            ps2FlushVu1AndGif();
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
         m_ioRegisters[address] = value;
         const uint32_t off = address & 7u;
-        const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
             writeCsrHalf(gs_regs.csr, off, value);
@@ -1231,7 +1287,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address == 0x1000E010u)
     {
-        const uint32_t current = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+        auto it = m_ioRegisters.find(address);
+        const uint32_t current = (it != m_ioRegisters.end()) ? it->second : 0u;
         uint32_t status = current & 0x3FFu;
         uint32_t mask = (current >> 16) & 0x3FFu;
 
@@ -1251,6 +1308,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (address >= 0x10003C00u && address < 0x10003E00u)
     {
+        ps2FlushVu1AndGif();
         m_vifWriteCount.fetch_add(1, std::memory_order_relaxed);
 
         switch (address)
@@ -1329,9 +1387,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
             }
 
             const uint32_t channelBase = address & 0xFFFFFF00;
-            const uint32_t madr = m_ioRegisters[channelBase + 0x10];
-            const uint32_t qwc = m_ioRegisters[channelBase + 0x20];
+            const auto getRegOrZero = [&](uint32_t reg) -> uint32_t {
+                auto it = m_ioRegisters.find(reg);
+                return (it != m_ioRegisters.end()) ? it->second : 0u;
+            };
+            const uint32_t madr = getRegOrZero(channelBase + 0x10);
+            const uint32_t qwc = getRegOrZero(channelBase + 0x20);
             m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+            const bool timedDma = g_gsFrontendTiming.load(std::memory_order_relaxed);
+            const auto dmaStart = timedDma ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) &&
                 (m_gsVRAM || channelBase == 0x10008000u))
@@ -1362,9 +1426,9 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                 }
                 else if (mode == 1)
                 {
-                    uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
-                    uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
-                    uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                    uint32_t tagAddr = getRegOrZero(channelBase + 0x30);
+                    uint32_t asr0 = getRegOrZero(channelBase + 0x40);
+                    uint32_t asr1 = getRegOrZero(channelBase + 0x50);
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const bool transferVifTagData = (chcr & (1u << 6)) != 0u &&
@@ -1374,15 +1438,37 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     std::array<uint32_t, 4> cycleCheckpoint{tagAddr, asr0, asr1, asp};
                     uint64_t cyclePower = 1u;
                     uint64_t cycleDistance = 0u;
-                    std::vector<uint8_t> chainBuf;
+                    std::vector<uint8_t> chainBuf = (channelBase == 0x10009000u)
+                        ? ps2AcquireVif1Buffer()
+                        : std::move(t_freeChainBuf);
+                    chainBuf.clear();
+
+                    auto appendRaw = [&](const uint8_t *src, size_t n)
+                    {
+                        const size_t oldSize = chainBuf.size();
+                        const size_t needed = oldSize + n;
+                        if (needed > chainBuf.capacity())
+                        {
+                            size_t newCap = std::max<size_t>(65536u, chainBuf.capacity());
+                            while (newCap < needed)
+                                newCap *= 2u;
+                            chainBuf.reserve(newCap);
+                        }
+                        chainBuf.resize(needed);
+                        std::memcpy(chainBuf.data() + oldSize, src, n);
+                    };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+                        if (srcAddr < PS2_RAM_SIZE && static_cast<uint64_t>(srcAddr) + bytes <= PS2_RAM_SIZE)
+                        {
+                            appendRaw(m_rdram + srcAddr, bytes);
+                            return;
+                        }
                         const bool scratch = isScratchpad(srcAddr);
-                        uint32_t src = 0;
-                        src = translateAddress(srcAddr);
+                        uint32_t src = translateAddress(srcAddr);
                         const uint8_t *base2;
                         uint32_t maxSz2;
                         if (scratch)
@@ -1405,58 +1491,51 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            appendRaw(base2 + src, chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
-                    };
-
-                    auto appendVifTagData = [&](uint32_t localTagAddr)
-                    {
-                        uint32_t tagPhys = 0u;
-                        const bool tagScratch = isScratchpad(localTagAddr);
-                        tagPhys = translateAddress(localTagAddr);
-
-                        const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
-                        const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
-                        if (tagPhys + 16u > localMax)
-                            return;
-
-                        // With TTE, every tag supplies two VIFcodes before its payload.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
                     };
 
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
 
                     while (true)
                     {
-                        const uint32_t currentTagAddr = tagAddr;
-                        const bool tagInSPR = isScratchpad(tagAddr);
-                        uint32_t physTag = 0;
-                        try
+                        const uint8_t *tp = nullptr;
+                        if (tagAddr <= PS2_RAM_SIZE - 16u)
                         {
-                            physTag = translateAddress(tagAddr);
-                        }
-                        catch (...)
-                        {
-                            break;
-                        }
-                        const uint8_t *tagBase;
-                        uint32_t tagMax;
-                        if (tagInSPR)
-                        {
-                            tagBase = m_scratchpad;
-                            tagMax = PS2_SCRATCHPAD_SIZE;
+                            tp = m_rdram + tagAddr;
                         }
                         else
                         {
-                            tagBase = m_rdram;
-                            tagMax = PS2_RAM_SIZE;
-                        }
-                        if (physTag + 16 > tagMax)
-                            break;
+                            const bool tagInSPR = isScratchpad(tagAddr);
+                            uint32_t physTag = 0;
+                            try
+                            {
+                                physTag = translateAddress(tagAddr);
+                            }
+                            catch (...)
+                            {
+                                break;
+                            }
+                            const uint8_t *tagBase;
+                            uint32_t tagMax;
+                            if (tagInSPR)
+                            {
+                                tagBase = m_scratchpad;
+                                tagMax = PS2_SCRATCHPAD_SIZE;
+                            }
+                            else
+                            {
+                                tagBase = m_rdram;
+                                tagMax = PS2_RAM_SIZE;
+                            }
+                            if (physTag + 16 > tagMax)
+                                break;
 
-                        const uint8_t *tp = tagBase + physTag;
+                            tp = tagBase + physTag;
+                        }
+
                         uint64_t tag = loadScalar<uint64_t>(tp, 0, 16, "dma chain tag", tagAddr);
                         uint16_t tagQwc = static_cast<uint16_t>(tag & 0xFFFF);
                         uint32_t id = static_cast<uint32_t>((tag >> 28) & 0x7);
@@ -1533,7 +1612,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         }
 
                         if (transferVifTagData)
-                            appendVifTagData(currentTagAddr);
+                        {
+                            // With TTE, every tag supplies two VIFcodes before its payload.
+                            appendRaw(tp + 8u, 8u);
+                        }
 
                         if (hasPayload)
                         {
@@ -1602,6 +1684,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     processPendingTransfers();
                 }
             }
+            if (timedDma)
+            {
+                g_eeDmaChainCalls.fetch_add(1u, std::memory_order_relaxed);
+                g_eeDmaChainNanos.fetch_add(
+                    static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - dmaStart)
+                            .count()),
+                    std::memory_order_relaxed);
+            }
         }
         return true;
     }
@@ -1632,6 +1724,12 @@ void PS2Memory::processPendingTransfers()
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
             submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            if (p.chainData.capacity() <= 16u * 1024u * 1024u &&
+                t_freeChainBuf.capacity() < p.chainData.capacity())
+            {
+                p.chainData.clear();
+                t_freeChainBuf = std::move(p.chainData);
+            }
         }
         else if (p.qwc > 0)
         {
@@ -1694,6 +1792,12 @@ void PS2Memory::processPendingTransfers()
         if (!p.chainData.empty())
         {
             processVIF0Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (p.chainData.capacity() <= 16u * 1024u * 1024u &&
+                t_freeChainBuf.capacity() < p.chainData.capacity())
+            {
+                p.chainData.clear();
+                t_freeChainBuf = std::move(p.chainData);
+            }
         }
         else if (p.qwc > 0)
         {
@@ -1751,7 +1855,8 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (!ps2EnqueueVif1Packet(this, std::move(p.chainData)))
+                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
         {
@@ -1778,7 +1883,8 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(m_scratchpad + srcPhys, chunk);
+                    if (!ps2EnqueueVif1Bytes(this, m_scratchpad + srcPhys, chunk))
+                        processVIF1Data(m_scratchpad + srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1795,7 +1901,8 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(srcPhys, chunk);
+                    if (!ps2EnqueueVif1Bytes(this, m_rdram + srcPhys, chunk))
+                        processVIF1Data(srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1866,25 +1973,39 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
 
 void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
 {
-    if (m_path3Masked || m_path3MaskedFifo.empty())
-        return;
+    const bool vu1Async = g_ps2Vu1StageAsync.load(std::memory_order_acquire);
+    std::vector<std::vector<uint8_t>> localFifo;
+    {
+        std::unique_lock<std::mutex> maskLock(g_ps2Path3MaskMutex, std::defer_lock);
+        if (vu1Async)
+            maskLock.lock();
+        if (m_path3Masked || m_path3MaskedFifo.empty())
+            return;
+        localFifo.swap(m_path3MaskedFifo);
+    }
 
     auto emit = [&](const uint8_t *packetData, uint32_t packetSize)
     {
-        if (m_gifArbiter)
-            m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false);
+        if (t_ps2Vu1DirectGif && m_gifPacketCallback)
+            m_gifPacketCallback(packetData, packetSize);
+        else if (m_gifArbiter)
+        {
+            const uint64_t seq = vu1Async
+                ? (t_ps2Vu1GifSeq != 0u ? t_ps2Vu1GifSeq : g_ps2GifNextSeq.fetch_add(1u, std::memory_order_relaxed))
+                : 0u;
+            m_gifArbiter->submit(GifPathId::Path3, packetData, packetSize, false, seq);
+        }
         else if (m_gifPacketCallback)
             m_gifPacketCallback(packetData, packetSize);
     };
 
-    for (const auto &packet : m_path3MaskedFifo)
+    for (const auto &packet : localFifo)
     {
         if (packet.size() >= 16u)
             emit(packet.data(), static_cast<uint32_t>(packet.size()));
     }
-    m_path3MaskedFifo.clear();
 
-    if (m_gifArbiter && drainImmediately)
+    if (m_gifArbiter && drainImmediately && (!vu1Async || t_ps2Vu1GifSeq == 0u))
         m_gifArbiter->drain();
 }
 
@@ -1893,9 +2014,19 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
     if (!data || sizeBytes < 16)
         return;
 
+    const bool vu1Async = g_ps2Vu1StageAsync.load(std::memory_order_acquire);
     if (pathId == GifPathId::Path3)
     {
-        if (m_path3Masked)
+        if (vu1Async)
+        {
+            std::lock_guard<std::mutex> maskLock(g_ps2Path3MaskMutex);
+            if (m_path3Masked)
+            {
+                m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
+                return;
+            }
+        }
+        else if (m_path3Masked)
         {
             m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
             return;
@@ -1903,12 +2034,38 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
         flushMaskedPath3Packets(false);
     }
 
+    static thread_local bool t_inDirectGif = false;
+    if (drainImmediately && m_gifPacketCallback &&
+        ((!vu1Async && (!m_gifArbiter || m_gifArbiter->empty())) || t_ps2Vu1DirectGif) &&
+        !t_inDirectGif)
+    {
+        struct DirectGuard
+        {
+            bool &flag;
+            explicit DirectGuard(bool &f) : flag(f) { flag = true; }
+            ~DirectGuard() { flag = false; }
+        } guard{t_inDirectGif};
+        m_gifPacketCallback(data, sizeBytes);
+        if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+            g_gifSubmitDirectCalls.fetch_add(1u, std::memory_order_relaxed);
+        if (!vu1Async && m_gifArbiter && !m_gifArbiter->empty())
+            m_gifArbiter->drain();
+        return;
+    }
+
     if (m_gifArbiter)
-        m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl);
+    {
+        const uint64_t seq = vu1Async
+            ? (t_ps2Vu1GifSeq != 0u ? t_ps2Vu1GifSeq : g_ps2GifNextSeq.fetch_add(1u, std::memory_order_relaxed))
+            : 0u;
+        m_gifArbiter->submit(pathId, data, sizeBytes, path2DirectHl, seq);
+        if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+            g_gifSubmitQueuedCalls.fetch_add(1u, std::memory_order_relaxed);
+    }
     else if (m_gifPacketCallback)
         m_gifPacketCallback(data, sizeBytes);
 
-    if (m_gifArbiter && drainImmediately)
+    if (m_gifArbiter && drainImmediately && (!vu1Async || t_ps2Vu1GifSeq == 0u))
         m_gifArbiter->drain();
 }
 
@@ -1953,6 +2110,9 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
     static constexpr uint32_t D_CTRL = 0x1000E000u;
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
+        return false;
+    if (g_ps2Vu1StageAsync.load(std::memory_order_acquire) &&
+        g_ps2GifMaxDrainSeq.load(std::memory_order_acquire) != std::numeric_limits<uint64_t>::max())
         return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
@@ -2146,6 +2306,9 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
 
     if (!m_rdram || !m_gsVRAM || m_path3Masked)
         return false;
+    if (g_ps2Vu1StageAsync.load(std::memory_order_acquire) &&
+        g_ps2GifMaxDrainSeq.load(std::memory_order_acquire) != std::numeric_limits<uint64_t>::max())
+        return false;
     if (m_gifArbiter && !m_gifArbiter->empty())
         return false;
     if ((chcr & 0x100u) == 0u || ((chcr >> 2u) & 0x3u) != 1u)
@@ -2289,8 +2452,11 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         {
             if ((address & 0xFF) == 0x00)
             {
-                uint32_t channelStatus = m_ioRegisters[address] & ~0x100u;
-                m_ioRegisters[address] = channelStatus;
+                auto it = m_ioRegisters.find(address);
+                if (it == m_ioRegisters.end())
+                    return 0u;
+                uint32_t channelStatus = it->second & ~0x100u;
+                it->second = channelStatus;
                 return channelStatus;
             }
         }
@@ -2313,6 +2479,9 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
             return 0;
         }
     }
+
+    if (address >= 0x10003C00u && address < 0x10003E00u)
+        ps2FlushVu1AndGif();
 
     auto it = m_ioRegisters.find(address);
     if (it != m_ioRegisters.end())

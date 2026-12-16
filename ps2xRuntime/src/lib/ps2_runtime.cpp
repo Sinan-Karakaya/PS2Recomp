@@ -9,6 +9,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/Stubs/CD.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
@@ -26,9 +27,27 @@
 #include <limits>
 #include <chrono>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <sstream>
+
+extern std::atomic<bool> g_gsFrontendTiming;
+std::atomic<bool> g_cpuFineTiming{[] {
+    const char *v = std::getenv("DQ8_CPU_STATS");
+    return v != nullptr && *v != '\0' && v[0] != '0';
+}()};
+std::atomic<uint64_t> g_eeVu0Calls{0};
+std::atomic<uint64_t> g_eeVu0Nanos{0};
+std::atomic<uint64_t> g_eeVifFlushCalls{0};
+std::atomic<uint64_t> g_eeVifFlushNanos{0};
+std::atomic<uint64_t> g_eeDispatchBranchCalls{0};
+std::atomic<uint64_t> g_eeCheckpointCalls{0};
+std::atomic<uint64_t> g_vu1StageBusyNanos{0};
+std::atomic<uint64_t> g_vu1StageWaitNanos{0};
 
 namespace ps2_stubs
 {
@@ -92,26 +111,7 @@ struct ProgramHeader
 namespace
 {
     template <class Present>
-    bool presentHostFrame(PS2Runtime &runtime, Present &&present)
-    {
-        try
-        {
-            present();
-            return true;
-        }
-        catch (const std::exception &error)
-        {
-            std::fprintf(stderr, "Error during host presentation: %s\n", error.what());
-        }
-        catch (...)
-        {
-            std::fprintf(stderr, "Error during host presentation: unknown exception\n");
-        }
-        // Return to run()'s normal cleanup so its joinable guest thread cannot
-        // be destroyed by exception unwinding, including delayed GS failures.
-        runtime.requestStop();
-        return false;
-    }
+    bool presentHostFrame(PS2Runtime &runtime, Present &&present);
 
     constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
@@ -240,18 +240,15 @@ namespace
 
     void copyVu0ContextToState(const R5900Context *ctx, VU1State &state)
     {
-        std::memset(&state, 0, sizeof(state));
-
-        for (uint32_t i = 0; i < 32u; ++i)
-        {
-            _mm_storeu_ps(state.vf[i], ctx->vu0_vf[i]);
-        }
+        static_assert(sizeof(ctx->vu0_vf) == sizeof(state.vf));
+        static_assert(sizeof(ctx->vu0_acc) == sizeof(state.acc));
+        std::memcpy(state.vf, ctx->vu0_vf, sizeof(state.vf));
         for (uint32_t i = 0; i < 16u; ++i)
         {
             state.vi[i] = static_cast<int16_t>(ctx->vi[i]);
         }
 
-        _mm_storeu_ps(state.acc, ctx->vu0_acc);
+        std::memcpy(state.acc, &ctx->vu0_acc, sizeof(state.acc));
         state.q = ctx->vu0_q;
         state.p = ctx->vu0_p;
         state.i = ctx->vu0_i;
@@ -262,9 +259,18 @@ namespace
         state.mac = ctx->vu0_mac_flags;
         state.clip = ctx->vu0_clip_flags;
         state.status = ctx->vu0_status;
-        state.itop = ctx->vu0_itop;
+        state.cycles = 0;
+        state.ebit = false;
+        state.haltAfterDelaySlot = false;
         state.dBitEnabled = (ctx->vu0_fbrst & (1u << 2)) != 0u;
         state.tBitEnabled = (ctx->vu0_fbrst & (1u << 3)) != 0u;
+        state.stoppedByD = false;
+        state.stoppedByT = false;
+        state.top = 0u;
+        state.itop = ctx->vu0_itop;
+        state.branchPending = false;
+        state.branchTarget = 0u;
+        state.branchDelay = 0u;
 
         state.vf[0][0] = 0.0f;
         state.vf[0][1] = 0.0f;
@@ -275,16 +281,15 @@ namespace
 
     void copyVu0StateToContext(const VU1State &state, R5900Context *ctx)
     {
-        for (uint32_t i = 0; i < 32u; ++i)
-        {
-            ctx->vu0_vf[i] = _mm_loadu_ps(state.vf[i]);
-        }
+        static_assert(sizeof(ctx->vu0_vf) == sizeof(state.vf));
+        static_assert(sizeof(ctx->vu0_acc) == sizeof(state.acc));
+        std::memcpy(ctx->vu0_vf, state.vf, sizeof(state.vf));
         for (uint32_t i = 0; i < 16u; ++i)
         {
             ctx->vi[i] = static_cast<uint16_t>(state.vi[i]);
         }
 
-        ctx->vu0_acc = _mm_loadu_ps(state.acc);
+        std::memcpy(&ctx->vu0_acc, state.acc, sizeof(state.acc));
         ctx->vu0_q = state.q;
         ctx->vu0_p = state.p;
         ctx->vu0_i = state.i;
@@ -571,11 +576,17 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
     m_debugUiUserData = userData;
 }
 
+void ps2ReleaseVu1Stage(const PS2Memory *memory);
+
 PS2Runtime::~PS2Runtime()
 {
     try
     {
         requestStop();
+        // The drive worker posts into m_eeScheduler, so it must finish before the scheduler goes.
+        ps2_stubs::cdDriveQuiesce();
+        // The VU1 stage's callbacks point into this runtime, so detach them before it goes.
+        ps2ReleaseVu1Stage(&m_memory);
         // The audio callback renders from the IOP subsystem.
         ps2_native_iop::stopAudio();
         m_iopSubsystem.reset();
@@ -646,6 +657,506 @@ ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
     return m_iopSubsystem->debugSnapshot();
 }
 
+std::atomic<bool> g_ps2Vu1StageAsync{false};
+std::atomic<uint64_t> g_ps2GifNextSeq{1u};
+std::atomic<uint64_t> g_ps2GifMaxDrainSeq{std::numeric_limits<uint64_t>::max()};
+extern std::atomic<uint64_t> g_ps2GifArbiterMinSeq;
+extern std::atomic<bool> g_ps2GifArbiterDraining;
+std::mutex g_ps2Path3MaskMutex;
+thread_local uint64_t t_ps2Vu1GifSeq = 0u;
+thread_local bool t_ps2Vu1DirectGif = false;
+thread_local bool t_ps2Vu1DBit = false;
+thread_local bool t_ps2Vu1TBit = false;
+thread_local uint32_t t_ps2Vu1StopBits = 0u;
+thread_local bool t_ps2Vu1StopDirty = false;
+
+namespace
+{
+    // DQ8_MTVU (or DQ8_VU1_STAGE) moves the full VIF1 + VU1 stream to its own
+    // worker thread via a deep copy/move packet queue so GameThread never stalls
+    // per-batch on VU1 top barriers.
+    class Vu1Stage
+    {
+    public:
+        using Executor = std::function<uint32_t(R5900Context *, uint32_t, uint32_t, uint32_t, bool, bool, bool)>;
+        using Vif1Runner = std::function<void(const uint8_t *, uint32_t)>;
+        using GifDrainer = std::function<void()>;
+        using CtxGetter = std::function<R5900Context *()>;
+
+        static constexpr uint32_t kFlushAll = 0xFFFFFFFFu;
+
+        void configure(const PS2Memory *memory, Executor exec, Vif1Runner vif1Runner, GifDrainer drainGif, CtxGetter getCtx)
+        {
+            stop();
+            m_memory = memory;
+            m_exec = std::move(exec);
+            m_vif1Runner = std::move(vif1Runner);
+            m_drainGif = std::move(drainGif);
+            m_getCtx = std::move(getCtx);
+        }
+        bool async() const { return m_async.load(std::memory_order_acquire); }
+
+        void start()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_async.load(std::memory_order_relaxed))
+            {
+                return;
+            }
+            m_stop = false;
+            m_async.store(true, std::memory_order_release);
+            g_ps2Vu1StageAsync.store(true, std::memory_order_release);
+            m_worker = std::thread([this] { run(); });
+        }
+
+        void stop()
+        {
+            if (!async())
+            {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+                m_pendingVif1.clear();
+                m_pendingBytes = 0u;
+                updateMaxDrainSeqLocked();
+            }
+            m_work.notify_all();
+            m_room.notify_all();
+            m_done.notify_all();
+            if (m_worker.joinable())
+            {
+                m_worker.join();
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_async.store(false, std::memory_order_release);
+            g_ps2Vu1StageAsync.store(false, std::memory_order_release);
+            m_stop = false;
+            m_stopBitsCtx = nullptr;
+            m_stopBitsDirty = false;
+        }
+
+        // Detaches the stage from the runtime that configured it (no-op for other memories).
+        void release(const PS2Memory *memory)
+        {
+            if (memory != m_memory)
+            {
+                return;
+            }
+            stop();
+            m_memory = nullptr;
+            m_exec = nullptr;
+            m_vif1Runner = nullptr;
+            m_drainGif = nullptr;
+            m_getCtx = nullptr;
+        }
+
+        bool enqueueVif1Owned(const PS2Memory *memory, std::vector<uint8_t> &&data)
+        {
+            if (memory != m_memory)
+            {
+                return false;
+            }
+            if (!async() || t_ps2Vu1GifSeq != 0u)
+            {
+                return false;
+            }
+            if (data.empty())
+            {
+                return true;
+            }
+            R5900Context *const ctx = m_getCtx ? m_getCtx() : nullptr;
+            const bool dBitEnabled = ctx ? ((ctx->vu0_fbrst & (1u << 10)) != 0u) : false;
+            const bool tBitEnabled = ctx ? ((ctx->vu0_fbrst & (1u << 11)) != 0u) : false;
+            const size_t pktSize = data.size();
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                if (!m_stop && !m_pendingVif1.empty() &&
+                    (m_pendingVif1.size() >= kMaxPendingPackets ||
+                     m_pendingBytes + pktSize > kMaxPendingBytes))
+                {
+                    const bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
+                    const auto waitStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    while (!m_stop && !m_pendingVif1.empty() &&
+                           (m_pendingVif1.size() >= kMaxPendingPackets ||
+                            m_pendingBytes + pktSize > kMaxPendingBytes))
+                    {
+                        ++m_waitingRoom;
+                        m_room.wait(lock);
+                        --m_waitingRoom;
+                    }
+                    if (timed)
+                    {
+                        g_vu1StageWaitNanos.fetch_add(
+                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now() - waitStart)
+                                                      .count()),
+                            std::memory_order_relaxed);
+                    }
+                }
+                if (m_stop)
+                {
+                    return true;
+                }
+                if (!m_async.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
+                applyPendingStopBitsLocked();
+                const uint64_t seq = g_ps2GifNextSeq.fetch_add(1u, std::memory_order_relaxed);
+                m_pendingBytes += pktSize;
+                m_pendingVif1.push_back(Vif1Packet{std::move(data), ctx, seq, dBitEnabled, tBitEnabled});
+                updateMaxDrainSeqLocked();
+            }
+            m_work.notify_one();
+            return true;
+        }
+
+        std::vector<uint8_t> acquireBuffer()
+        {
+            std::vector<uint8_t> buf;
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!m_freeBufs.empty())
+            {
+                buf = std::move(m_freeBufs.back());
+                m_freeBufs.pop_back();
+            }
+            return buf;
+        }
+
+        bool enqueueVif1Copy(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes)
+        {
+            if (memory != m_memory)
+            {
+                return false;
+            }
+            if (!async() || t_ps2Vu1GifSeq != 0u)
+            {
+                return false;
+            }
+            if (!data || sizeBytes == 0u)
+            {
+                return true;
+            }
+            std::vector<uint8_t> buf;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_freeBufs.empty())
+                {
+                    buf = std::move(m_freeBufs.back());
+                    m_freeBufs.pop_back();
+                }
+            }
+            buf.resize(sizeBytes);
+            std::memcpy(buf.data(), data, sizeBytes);
+            return enqueueVif1Owned(memory, std::move(buf));
+        }
+
+        void runMscalOrMscnt(R5900Context *ctx, uint32_t startPc, uint32_t top, uint32_t itop, bool resume)
+        {
+            if (t_ps2Vu1GifSeq != 0u)
+            {
+                const uint32_t stopBits =
+                    m_exec(nullptr, startPc, top, itop, resume, t_ps2Vu1DBit, t_ps2Vu1TBit);
+                t_ps2Vu1StopBits = stopBits;
+                t_ps2Vu1StopDirty = true;
+                return;
+            }
+            const bool dBitEnabled = ctx ? ((ctx->vu0_fbrst & (1u << 10)) != 0u) : false;
+            const bool tBitEnabled = ctx ? ((ctx->vu0_fbrst & (1u << 11)) != 0u) : false;
+            const uint32_t stopBits = m_exec(ctx, startPc, top, itop, resume, dBitEnabled, tBitEnabled);
+            if (ctx)
+            {
+                ctx->vu0_vpu_stat = (ctx->vu0_vpu_stat & ~0x0600u) | stopBits;
+            }
+        }
+
+        void flushAll(bool syncStopBits = true)
+        {
+            if (!async() || t_ps2Vu1GifSeq != 0u)
+            {
+                return;
+            }
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (m_running || !m_pendingVif1.empty())
+            {
+                const bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
+                const auto waitStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                while (m_running || !m_pendingVif1.empty())
+                {
+                    ++m_waitingFlush;
+                    m_done.wait(lock);
+                    --m_waitingFlush;
+                }
+                if (timed)
+                {
+                    g_vu1StageWaitNanos.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - waitStart)
+                                                  .count()),
+                        std::memory_order_relaxed);
+                }
+            }
+            if (syncStopBits)
+            {
+                applyPendingStopBitsLocked();
+            }
+        }
+
+        void flushForTop(uint32_t top, bool syncStopBits = true)
+        {
+            (void)top;
+            flushAll(syncStopBits);
+        }
+
+        void drainGif()
+        {
+            if (m_drainGif)
+            {
+                m_drainGif();
+            }
+        }
+
+    private:
+        struct Vif1Packet
+        {
+            std::vector<uint8_t> bytes;
+            R5900Context *ctx;
+            uint64_t seq;
+            bool dBitEnabled;
+            bool tBitEnabled;
+        };
+
+        static constexpr size_t kMaxPendingPackets = 1024u;
+        static constexpr size_t kMaxPendingBytes = 24u * 1024u * 1024u;
+
+        void updateMaxDrainSeqLocked() const
+        {
+            uint64_t minActive = m_runningSeq;
+            if (!m_pendingVif1.empty() && m_pendingVif1.front().seq < minActive)
+            {
+                minActive = m_pendingVif1.front().seq;
+            }
+            const uint64_t limit = (minActive == std::numeric_limits<uint64_t>::max())
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : (minActive - 1u);
+            g_ps2GifMaxDrainSeq.store(limit, std::memory_order_release);
+        }
+
+        void applyPendingStopBitsLocked()
+        {
+            if (m_stopBitsDirty && m_stopBitsCtx)
+            {
+                m_stopBitsCtx->vu0_vpu_stat = (m_stopBitsCtx->vu0_vpu_stat & ~0x0600u) | m_lastStopBits;
+                m_stopBitsDirty = false;
+            }
+        }
+
+        void run()
+        {
+            ThreadNaming::SetCurrentThreadName("VU1Stage");
+            for (;;)
+            {
+                Vif1Packet pkt{};
+                {
+                    std::unique_lock<std::mutex> lock(m_mutex);
+                    m_work.wait(lock, [this] { return m_stop || !m_pendingVif1.empty(); });
+                    if (m_pendingVif1.empty())
+                    {
+                        return;
+                    }
+                    pkt = std::move(m_pendingVif1.front());
+                    m_pendingVif1.pop_front();
+                    m_pendingBytes -= pkt.bytes.size();
+                    m_running = true;
+                    m_runningSeq = pkt.seq;
+                    updateMaxDrainSeqLocked();
+                }
+                struct SeqGuard
+                {
+                    ~SeqGuard()
+                    {
+                        t_ps2Vu1GifSeq = 0u;
+                        t_ps2Vu1DirectGif = false;
+                        t_ps2Vu1DBit = false;
+                        t_ps2Vu1TBit = false;
+                        t_ps2Vu1StopBits = 0u;
+                        t_ps2Vu1StopDirty = false;
+                    }
+                } seqGuard;
+                const bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
+                const auto busyStart = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (m_drainGif && g_ps2GifArbiterMinSeq.load(std::memory_order_acquire) < pkt.seq)
+                {
+                    m_drainGif();
+                }
+                t_ps2Vu1GifSeq = pkt.seq;
+                const uint64_t arbiterMinSeq = g_ps2GifArbiterMinSeq.load(std::memory_order_acquire);
+                t_ps2Vu1DirectGif =
+                    arbiterMinSeq >= pkt.seq &&
+                    !g_ps2GifArbiterDraining.load(std::memory_order_acquire);
+                t_ps2Vu1DBit = pkt.dBitEnabled;
+                t_ps2Vu1TBit = pkt.tBitEnabled;
+                t_ps2Vu1StopBits = 0u;
+                t_ps2Vu1StopDirty = false;
+                if (m_vif1Runner && !pkt.bytes.empty())
+                {
+                    m_vif1Runner(pkt.bytes.data(), static_cast<uint32_t>(pkt.bytes.size()));
+                }
+                t_ps2Vu1DirectGif = false;
+                t_ps2Vu1GifSeq = 0u;
+                const bool stopDirty = t_ps2Vu1StopDirty;
+                const uint32_t stopBits = t_ps2Vu1StopBits;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_runningSeq = std::numeric_limits<uint64_t>::max();
+                    if (stopDirty && pkt.ctx)
+                    {
+                        m_stopBitsCtx = pkt.ctx;
+                        m_lastStopBits = stopBits;
+                        m_stopBitsDirty = true;
+                    }
+                    updateMaxDrainSeqLocked();
+                    if (m_freeBufs.size() < 8u && pkt.bytes.capacity() <= 16u * 1024u * 1024u)
+                    {
+                        pkt.bytes.clear();
+                        m_freeBufs.push_back(std::move(pkt.bytes));
+                    }
+                }
+                if (m_drainGif &&
+                    g_ps2GifArbiterMinSeq.load(std::memory_order_acquire) <=
+                        g_ps2GifMaxDrainSeq.load(std::memory_order_acquire))
+                {
+                    m_drainGif();
+                }
+                if (timed)
+                {
+                    g_vu1StageBusyNanos.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - busyStart)
+                                                  .count()),
+                        std::memory_order_relaxed);
+                }
+                bool notifyRoom = false;
+                bool notifyDone = false;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_running = false;
+                    notifyRoom = m_waitingRoom > 0u;
+                    notifyDone = m_waitingFlush > 0u;
+                }
+                if (notifyRoom)
+                {
+                    m_room.notify_all();
+                }
+                if (notifyDone)
+                {
+                    m_done.notify_all();
+                }
+            }
+        }
+
+        Executor m_exec;
+        Vif1Runner m_vif1Runner;
+        GifDrainer m_drainGif;
+        CtxGetter m_getCtx;
+        const PS2Memory *m_memory = nullptr;
+        std::mutex m_mutex;
+        std::condition_variable m_work;
+        std::condition_variable m_room;
+        std::condition_variable m_done;
+        std::deque<Vif1Packet> m_pendingVif1;
+        std::vector<std::vector<uint8_t>> m_freeBufs;
+        std::thread m_worker;
+        std::atomic<bool> m_async{false};
+        bool m_stop = false;
+        bool m_running = false;
+        size_t m_pendingBytes = 0u;
+        uint32_t m_waitingRoom = 0u;
+        uint32_t m_waitingFlush = 0u;
+        uint64_t m_runningSeq = std::numeric_limits<uint64_t>::max();
+        R5900Context *m_stopBitsCtx = nullptr;
+        uint32_t m_lastStopBits = 0u;
+        bool m_stopBitsDirty = false;
+    };
+
+    // Intentionally leaked: the worker must outlive static destruction.
+    Vu1Stage &vu1Stage()
+    {
+        static Vu1Stage *const stage = new Vu1Stage();
+        return *stage;
+    }
+
+    template <class Present>
+    bool presentHostFrame(PS2Runtime &runtime, Present &&present)
+    {
+        try
+        {
+            if (g_ps2Vu1StageAsync.load(std::memory_order_acquire))
+            {
+                vu1Stage().drainGif();
+            }
+            present();
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            std::fprintf(stderr, "Error during host presentation: %s\n", error.what());
+        }
+        catch (...)
+        {
+            std::fprintf(stderr, "Error during host presentation: unknown exception\n");
+        }
+        // Return to run()'s normal cleanup so its joinable guest thread cannot
+        // be destroyed by exception unwinding, including delayed GS failures.
+        runtime.requestStop();
+        return false;
+    }
+}
+
+void ps2FlushVu1AndGif(bool syncStopBits = true)
+{
+    if (!g_ps2Vu1StageAsync.load(std::memory_order_acquire) || t_ps2Vu1GifSeq != 0u)
+    {
+        return;
+    }
+    const bool timed = g_gsFrontendTiming.load(std::memory_order_relaxed);
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    vu1Stage().flushAll(syncStopBits);
+    vu1Stage().drainGif();
+    if (timed)
+    {
+        g_eeVifFlushCalls.fetch_add(1u, std::memory_order_relaxed);
+        g_eeVifFlushNanos.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count()),
+            std::memory_order_relaxed);
+    }
+}
+
+std::vector<uint8_t> ps2AcquireVif1Buffer()
+{
+    return vu1Stage().acquireBuffer();
+}
+
+bool ps2EnqueueVif1Packet(const PS2Memory *memory, std::vector<uint8_t> &&data)
+{
+    return vu1Stage().enqueueVif1Owned(memory, std::move(data));
+}
+
+bool ps2EnqueueVif1Bytes(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes)
+{
+    return vu1Stage().enqueueVif1Copy(memory, data, sizeBytes);
+}
+
+void ps2ReleaseVu1Stage(const PS2Memory *memory)
+{
+    vu1Stage().release(memory);
+}
+
 bool PS2Runtime::syncCoreSubsystems()
 {
     uint8_t *const rdram = m_memory.getRDRAM();
@@ -663,43 +1174,58 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
+    m_memory.setGifPacketCallback([this](const uint8_t *data, uint32_t size)
+                                  { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    auto runVu1Job = [this](R5900Context *cpuContext, uint32_t startPC, uint32_t top,
+                            uint32_t itop, bool resume, bool dBitEnabled, bool tBitEnabled) -> uint32_t
+    {
+        (void)cpuContext;
+        m_vu1.state().dBitEnabled = dBitEnabled;
+        m_vu1.state().tBitEnabled = tBitEnabled;
+        if (resume)
+        {
+            m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                         m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                         m_gs, &m_memory, top, itop, 65536);
+        }
+        else
+        {
+            m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                          m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                          m_gs, &m_memory, startPC, top, itop, 65536);
+        }
+        return (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+               (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+    };
+    vu1Stage().configure(
+        &m_memory,
+        runVu1Job,
+        [this](const uint8_t *data, uint32_t sizeBytes) { m_memory.processVIF1Data(data, sizeBytes); },
+        [this]() { m_gifArbiter.drain(); },
+        [this]() { return m_eeScheduler ? m_eeScheduler->currentContext() : &m_cpuContext; });
+    const char *mtvuEnv = std::getenv("DQ8_MTVU");
+    const char *vu1Env = std::getenv("DQ8_VU1_STAGE");
+    bool enableMtvu = true;
+    if (mtvuEnv != nullptr && *mtvuEnv != '\0')
+        enableMtvu = std::strcmp(mtvuEnv, "0") != 0;
+    else if (vu1Env != nullptr && *vu1Env != '\0')
+        enableMtvu = std::strcmp(vu1Env, "0") != 0;
+    if (enableMtvu)
+    {
+        vu1Stage().start();
+    }
+    m_memory.setVu1WriteBarrier([](uint32_t top) { vu1Stage().flushForTop(top); });
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     R5900Context *cpuContext =
+                                         m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     vu1Stage().runMscalOrMscnt(cpuContext, startPC, top, itop, false); });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
-                                     {
-                                         cpuContext = &m_cpuContext;
-                                     }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
-                                     m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
-                                                  m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
-                                                  m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     R5900Context *cpuContext =
+                                         m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     vu1Stage().runMscalOrMscnt(cpuContext, 0u, top, itop, true); });
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
@@ -1114,17 +1640,13 @@ namespace
 
     bool generatedFunctionTableSlot(uint32_t address, uint32_t &slot)
     {
-        if ((address & 3u) != 0u || g_ps2RecompiledFunctionTableSlotCount == 0u)
-        {
-            return false;
-        }
-
-        if (address < g_ps2RecompiledFunctionTableBase || address >= g_ps2RecompiledFunctionTableEnd)
-        {
-            return false;
-        }
-
         const uint32_t offset = address - g_ps2RecompiledFunctionTableBase;
+        const uint32_t span = g_ps2RecompiledFunctionTableEnd - g_ps2RecompiledFunctionTableBase;
+        if (offset >= span || (offset & 3u) != 0u)
+        {
+            return false;
+        }
+
         slot = offset >> 2;
         return slot < g_ps2RecompiledFunctionTableSlotCount;
     }
@@ -1201,6 +1723,12 @@ bool PS2Runtime::hasFunction(uint32_t address) const
 {
     const RecompiledFunction *slot = functionTableSlotPointer(address);
     return slot != nullptr && *slot != nullptr;
+}
+
+PS2Runtime::RecompiledFunction PS2Runtime::lookupFunctionOrNull(uint32_t address)
+{
+    const RecompiledFunction *slot = functionTableSlotPointer(address);
+    return (slot != nullptr && *slot != nullptr) ? *slot : nullptr;
 }
 
 const char *describeGuestBranchKind(PS2Runtime::GuestBranchKind kind)
@@ -1436,20 +1964,31 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      GuestBranchKind kind,
                                      const char *debugName)
 {
+    if (m_eeScheduler && (++m_eeScheduler->branchStatsBatch() & 255u) == 0u &&
+        g_gsFrontendTiming.load(std::memory_order_relaxed))
+    {
+        g_eeDispatchBranchCalls.fetch_add(256u, std::memory_order_relaxed);
+    }
     ctx->pc = targetPc;
     const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
 
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
-    if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+    if (m_eeScheduler && m_eeScheduler->checkpointDueFast(EeScheduler::kGuestDispatchCycles))
     {
         return false;
     }
 
+    // Resolve the target slot once. hasFunction() and lookupFunction() both
+    // walk the same dense table plus the region resolver, and lookupFunction()
+    // also records dispatch history that only matters for diagnostics.
+    RecompiledFunction *const targetSlot = functionTableSlotPointer(targetPc);
+    const bool targetExists = targetSlot != nullptr && *targetSlot != nullptr;
+
     if (!isCall)
     {
-        if (!hasFunction(targetPc))
+        if (!targetExists)
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
@@ -1458,7 +1997,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    if (!targetExists)
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -1479,21 +2018,55 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
-    const uint32_t entryPc = ctx->pc;
-    targetFn(rdram, ctx, this);
-
-    if (isStopRequested() || ctx->pc == 0u)
+    RecompiledFunction targetFn = *targetSlot;
+    const uint32_t initialEntryPc = ctx->pc;
+    const uint32_t entrySp = getRegU32(ctx, 29);
+    for (uint32_t hops = 0u;; ++hops)
     {
-        return false;
-    }
+        targetFn(rdram, ctx, this);
 
-    if (ctx->pc == entryPc)
-    {
-        ctx->pc = fallthroughPc;
-    }
+        if (isStopRequested() || ctx->pc == 0u)
+        {
+            return false;
+        }
 
-    return ctx->pc == fallthroughPc;
+        if (ctx->pc == fallthroughPc && (hops == 0u || getRegU32(ctx, 29) == entrySp))
+        {
+            return true;
+        }
+
+        // Only the direct callee of this JAL (hops == 0) may be an HLE stub
+        // returning with ctx->pc untouched; on hops > 0, ctx->pc == entryPc is
+        // a split-function loop backedge, never a stub return.
+        if (hops == 0u && ctx->pc == initialEntryPc &&
+            (!m_eeScheduler || !m_eeScheduler->hasPendingCheckpoint()))
+        {
+            ctx->pc = fallthroughPc;
+            return true;
+        }
+
+        if (hops >= 63u ||
+            getRegU32(ctx, 29) > entrySp ||
+            !m_eeScheduler ||
+            !m_eeScheduler->canContinueInlineChain() ||
+            m_memory.m_pendingVifInterrupts.load(std::memory_order_relaxed) != 0u)
+        {
+            return false;
+        }
+
+        if (m_eeScheduler->checkpointDueFast(EeScheduler::kGuestDispatchCycles))
+        {
+            return false;
+        }
+
+        RecompiledFunction *const nextSlot = functionTableSlotPointer(ctx->pc);
+        if (!nextSlot || !*nextSlot)
+        {
+            return false;
+        }
+
+        targetFn = *nextSlot;
+    }
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -1522,13 +2095,33 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
         return;
     }
 
-    m_vu0.reset();
+    const bool timed = g_cpuFineTiming.load(std::memory_order_relaxed);
+    const bool statsEnabled = timed || g_gsFrontendTiming.load(std::memory_order_relaxed);
+    const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     copyVu0ContextToState(ctx, m_vu0.state());
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
                   startPC, 0u, ctx->vu0_itop, 4096);
     copyVu0StateToContext(m_vu0.state(), ctx);
+    if (statsEnabled)
+    {
+        static uint32_t s_vu0StatsBatch = 0u;
+        if (timed)
+        {
+            g_eeVu0Calls.fetch_add(1u, std::memory_order_relaxed);
+            g_eeVu0Nanos.fetch_add(
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count()),
+                std::memory_order_relaxed);
+        }
+        else if ((++s_vu0StatsBatch & 63u) == 0u)
+        {
+            g_eeVu0Calls.fetch_add(64u, std::memory_order_relaxed);
+        }
+    }
 }
 
 void PS2Runtime::vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address)
@@ -2319,7 +2912,11 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    return m_eeScheduler->checkpointDue(cycles);
+    if ((++m_eeScheduler->chkptStatsBatch() & 255u) == 0u && g_gsFrontendTiming.load(std::memory_order_relaxed))
+    {
+        g_eeCheckpointCalls.fetch_add(256u, std::memory_order_relaxed);
+    }
+    return m_eeScheduler->checkpointDueFast(cycles);
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
@@ -2526,6 +3123,9 @@ void PS2Runtime::run()
     const auto kernelTraceInterval = std::chrono::milliseconds(kernelTraceEnv ? std::max(0, std::atoi(kernelTraceEnv)) : 0);
     auto nextKernelTrace = std::chrono::steady_clock::now() + kernelTraceInterval;
     uint64_t tick = 0;
+    uint64_t lastPresentTick = std::numeric_limits<uint64_t>::max();
+    std::chrono::steady_clock::time_point lastPresentEnd{};
+    int consecutiveVsync60Presents = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         if (kernelTraceInterval.count() > 0 && std::chrono::steady_clock::now() >= nextKernelTrace)
@@ -2580,14 +3180,59 @@ void PS2Runtime::run()
         ps2PadSetGuestFrame(eeScheduler().currentVSyncTick());
         if (m_framePump)
         {
-            static uint64_t s_lastNativeTick = std::numeric_limits<uint64_t>::max();
-            const uint64_t currentTick = eeScheduler().currentVSyncTick();
-            const bool newFrame = currentTick != s_lastNativeTick;
+            const uint64_t currentTick = eeScheduler().currentPresentTick();
+            const bool newFrame = currentTick != lastPresentTick;
             if (newFrame)
             {
+                const auto presentStart = std::chrono::steady_clock::now();
                 if (!presentHostFrame(*this, [&] { gs().latchHostPresentationFrame(); }))
                     break;
-                s_lastNativeTick = currentTick;
+                const auto presentEnd = std::chrono::steady_clock::now();
+                lastPresentTick = currentTick;
+
+                if (lastPresentEnd != std::chrono::steady_clock::time_point{})
+                {
+                    const auto dt = presentEnd - lastPresentEnd;
+                    const auto presentElapsed = presentEnd - presentStart;
+                    if (dt >= std::chrono::microseconds(15500) &&
+                        dt <= std::chrono::microseconds(17800) &&
+                        presentElapsed >= std::chrono::microseconds(9000))
+                    {
+                        if (consecutiveVsync60Presents < 4)
+                        {
+                            ++consecutiveVsync60Presents;
+                        }
+                        if (consecutiveVsync60Presents >= 4)
+                        {
+                            const auto lastTickHost = eeScheduler().lastPresentTickHostTime();
+                            if (lastTickHost != std::chrono::steady_clock::time_point{})
+                            {
+                                const auto targetTick = presentEnd + std::chrono::microseconds(1000);
+                                auto err = targetTick - lastTickHost;
+                                const auto halfDt = dt / 2;
+                                while (err > halfDt)
+                                {
+                                    err -= dt;
+                                }
+                                while (err < -halfDt)
+                                {
+                                    err += dt;
+                                }
+                                if (std::abs(err.count()) > 50'000)
+                                {
+                                    constexpr std::chrono::nanoseconds kMaxNudge = std::chrono::microseconds(250);
+                                    const auto nudge = std::clamp(err / 4, -kMaxNudge, kMaxNudge);
+                                    eeScheduler().nudgeVBlankPhase(nudge);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        consecutiveVsync60Presents = 0;
+                    }
+                }
+                lastPresentEnd = presentEnd;
             }
             else
             {
@@ -2605,7 +3250,7 @@ void PS2Runtime::run()
                     const int parsed = value ? std::atoi(value) : 0;
                     return parsed > 0 ? parsed : 1000;
                 }();
-                std::this_thread::sleep_for(std::chrono::microseconds(idleMicros));
+                eeScheduler().waitForPresentTick(lastPresentTick, std::chrono::microseconds(idleMicros));
             }
             if (!m_framePump(m_framePumpUserData))
             {

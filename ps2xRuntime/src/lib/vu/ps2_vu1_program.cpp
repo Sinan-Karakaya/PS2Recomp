@@ -19,6 +19,9 @@
 #include PS2X_VU_PROGRAM_EXTERN_INCLUDE
 #endif
 
+extern std::atomic<bool> g_gsFrontendTiming;
+std::atomic<uint64_t> g_vu1ExactUpperCalls{0};
+
 namespace ps2_vu_program
 {
 namespace
@@ -61,6 +64,15 @@ std::atomic<uint64_t> g_epoch{0u};
 void forgetRoutines()
 {
     g_epoch.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool compiledWithBlockSyncKick()
+{
+#ifdef PS2X_VU_BLOCK_SYNC_KICK
+    return true;
+#else
+    return false;
+#endif
 }
 
 Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
@@ -107,17 +119,95 @@ void setProfileDirectory(std::string directory)
     profileDirectory() = std::move(directory);
 }
 
-void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+namespace
 {
+constexpr uint32_t kMaxMissingReports = 16u;
+std::atomic<uint32_t> g_missingReported{0u};
+std::atomic<bool> g_missingOverflowed{false};
+std::mutex g_missingMutex;
+std::set<std::pair<uint64_t, uint32_t>> g_missingSeen;
+
+uint64_t imageHash(const uint8_t *code, uint32_t codeSize)
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (uint32_t i = 0; i < codeSize; ++i)
+        hash = (hash ^ code[i]) * 1099511628211ull;
+    return hash;
+}
+
+// A program with no compiled routine still runs, in the interpreter, which is
+// several times slower than the compiled one. Without this the only sign is a
+// frame rate that drops in one scene. Reported once per image and entry, up to
+// kMaxMissingReports, with the image id that PS2_VU_PROGRAM_PROFILE names the
+// saved file after.
+void reportMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
+{
+    // A build with no compiled programs, such as the generic runtime's tests,
+    // is not missing any.
+    if (std::size(kEntries) <= 1u || g_missingOverflowed.load(std::memory_order_relaxed))
+        return;
+    // The image is hashed once per entry and microcode generation, as find()
+    // answers once; a program that stays missing is looked up on every run.
+    struct Seen
+    {
+        const uint8_t *code = nullptr;
+        uint64_t generation = 0u;
+        uint64_t epoch = 0u;
+        uint32_t pc = 0u;
+        bool valid = false;
+    };
+    thread_local std::array<Seen, 2048> recent{};
+    Seen &slot = recent[(pc / 8u) & 2047u];
+    const uint64_t epoch = g_epoch.load(std::memory_order_relaxed);
+    if (slot.valid && slot.code == code && slot.generation == generation && slot.epoch == epoch &&
+        slot.pc == pc)
+        return;
+    slot = {code, generation, epoch, pc, true};
+
+    const uint64_t hash = imageHash(code, codeSize);
+    const std::lock_guard lock(g_missingMutex);
+    if (g_missingOverflowed.load(std::memory_order_relaxed) || !g_missingSeen.emplace(hash, pc).second)
+        return;
+    if (g_missingSeen.size() > kMaxMissingReports)
+    {
+        g_missingOverflowed.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "[VU1] more programs without a compiled routine; not reporting further ones\n");
+        return;
+    }
+    g_missingReported.fetch_add(1u, std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[VU1] no compiled routine for the program reached at 0x%X (image %016llx): running it in the "
+                 "interpreter, which is slower. PS2_VU_PROGRAM_PROFILE=<dir> saves it for compilation.\n",
+                 pc, static_cast<unsigned long long>(hash));
+}
+}
+
+uint32_t reportedMissingCount()
+{
+    return g_missingReported.load(std::memory_order_relaxed);
+}
+
+void forgetReportedMissing()
+{
+    {
+        const std::lock_guard lock(g_missingMutex);
+        g_missingSeen.clear();
+        g_missingReported.store(0u, std::memory_order_relaxed);
+        g_missingOverflowed.store(false, std::memory_order_relaxed);
+    }
+    forgetRoutines(); // each thread's recent answers are keyed by this epoch
+}
+
+void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
+{
+    reportMissing(code, codeSize, pc, generation);
     const std::string &directory = profileDirectory();
     if (directory.empty())
         return;
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
     static std::set<std::pair<uint64_t, uint32_t>> recorded;
-    uint64_t hash = 14695981039346656037ull;
-    for (uint32_t i = 0; i < codeSize; ++i)
-        hash = (hash ^ code[i]) * 1099511628211ull;
+    const uint64_t hash = imageHash(code, codeSize);
     if (!recorded.emplace(hash, pc).second)
         return;
     char name[20];
@@ -151,7 +241,7 @@ void noteJump(PS2Memory *memory, uint32_t target)
     seen.set(pair);
     const uint8_t *code = memory->getVU1Code();
     if (!find(code, PS2_VU1_CODE_SIZE, target, generation))
-        recordMissing(code, PS2_VU1_CODE_SIZE, target);
+        recordMissing(code, PS2_VU1_CODE_SIZE, target, generation);
 }
 
 void Access::pendVf(VU1Interpreter &vu, uint8_t reg, uint8_t lanes, uint64_t ready)
@@ -224,19 +314,28 @@ void Access::finish(VU1Interpreter &vu, uint64_t cycle, uint32_t workingClip, ui
 
 Run::Run(VU1Interpreter &vu)
     : m_vu(vu), m_state(Access::state(vu)), m_data(Access::data(vu)),
-      m_base(Access::cycle(vu)), m_generation(Access::codeGeneration(vu))
+      m_base(Access::cycle(vu)), m_generation(Access::codeGeneration(vu)),
+      m_pcMask(Access::unit(vu) == Unit::VU1 ? 0x3FFFu : 0x0FFFu),
+      m_dataMask(Access::unit(vu) == Unit::VU1 ? 0x3FF0u : 0x0FF0u),
+      m_kickActive(Access::xgkickActive(vu)),
+      m_kickFinishCycle(computeKickFinishCycle())
 {
     // Drained on entry, so every ready cycle is now.
     m_backupValue = Access::branchBackup(vu, m_backupReg);
     m_workingClip = Access::workingClip(vu);
 }
 
-void Run::exactUpper(uint32_t upper)
+Run::PendingFlags *Run::exactUpper(uint32_t upper, uint32_t cycle, PendingFlags *flagTail)
 {
+    if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+        g_vu1ExactUpperCalls.fetch_add(1u, std::memory_order_relaxed);
     const uint32_t fs = (upper >> 11u) & 31u, ft = (upper >> 16u) & 31u;
     const UpperInputs inputs{m_state.vf[fs], m_state.vf[ft], m_state.acc, m_state.i, m_state.q};
     m_upper = {};
     ps2_vu_detail::upper::computeUpper(upper, inputs, m_upper);
+    if (m_upper.hasFmac)
+        *flagTail++ = {cycle, 3u, m_upper.mac, spreadStatus(m_upper.sticky)};
+    return flagTail;
 }
 
 bool Run::progressKick(uint32_t cycle, uint32_t nextPc)
@@ -252,6 +351,190 @@ bool Run::progressKick(uint32_t cycle, uint32_t nextPc)
     return false;
 }
 
+uint32_t Run::computeKickFinishCycle() const
+{
+    if (!Access::xgkickActive(m_vu))
+        return std::numeric_limits<uint32_t>::max();
+    const auto &xk = Access::xgkick(m_vu);
+    if (xk.currentTagEnd == 0u)
+    {
+        const uint32_t need = (xk.cycleCredit >= 2u) ? 0u : (2u - xk.cycleCredit);
+        return m_kickCycle + need;
+    }
+    const uint32_t remBytes = (xk.currentTagEnd > xk.copiedBytes) ? (xk.currentTagEnd - xk.copiedBytes) : 0u;
+    const uint32_t remQwords = (remBytes + 15u) / 16u;
+    const uint32_t totalCreditNeeded = remQwords * 2u;
+    const uint32_t delta = (totalCreditNeeded > xk.cycleCredit) ? (totalCreditNeeded - xk.cycleCredit) : 0u;
+    return m_kickCycle + delta;
+}
+
+Run::SyncResult Run::syncKick(uint32_t targetCycle, uint32_t pc)
+{
+    auto &xk = Access::xgkick(m_vu);
+    const uint32_t dataSize = Access::dataSize(m_vu);
+    if (!xk.active || !m_data || dataSize == 0u)
+        return {std::numeric_limits<uint32_t>::max(), xk.active};
+
+    const auto failReserved = [&](uint32_t code) {
+        m_state.pc = pc;
+        m_state.cycles = m_base + m_kickCycle;
+        Access::setCycle(m_vu, m_base + m_kickCycle);
+        Access::reportReserved(m_vu, false, code);
+        xk.active = false;
+        m_stale = true;
+    };
+
+    const uint32_t dataMask = (dataSize & (dataSize - 1u)) == 0u ? (dataSize - 1u) : 0u;
+    while (xk.active && m_kickCycle < targetCycle)
+    {
+        const uint32_t availCycles = targetCycle - m_kickCycle;
+        if (xk.currentTagEnd == 0u)
+        {
+            const uint32_t need = (xk.cycleCredit >= 2u) ? 0u : (2u - xk.cycleCredit);
+            if (availCycles < need)
+            {
+                xk.cycleCredit += availCycles;
+                m_kickCycle = targetCycle;
+                break;
+            }
+            m_kickCycle += need;
+            xk.cycleCredit = (xk.cycleCredit + need) - 2u;
+
+            if (xk.copiedBytes > Access::kXgkickBufferSize - 16u)
+            {
+                failReserved(0xFFFFFFFBu);
+                break;
+            }
+
+            const uint32_t qwordOffset = xk.copiedBytes;
+            const uint32_t rawSource = xk.sourceAddress + qwordOffset;
+            const uint32_t source = dataMask != 0u ? (rawSource & dataMask) : (rawSource % dataSize);
+            const uint32_t firstBytes = std::min(16u, dataSize - source);
+            std::memcpy(xk.packet.data() + qwordOffset, m_data + source, firstBytes);
+            if (firstBytes < 16u)
+                std::memcpy(xk.packet.data() + qwordOffset + firstBytes, m_data, 16u - firstBytes);
+            xk.copiedBytes += 16u;
+
+            uint64_t tagLo = 0u;
+            std::memcpy(&tagLo, xk.packet.data() + qwordOffset, sizeof(tagLo));
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+
+            uint64_t tagBytes = 16u;
+            if (format == 0u)
+                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+            else if (format == 1u)
+                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+            else if (format == 2u)
+                tagBytes += static_cast<uint64_t>(nloop) * 16u;
+            else
+            {
+                failReserved(0xFFFFFFF8u);
+                break;
+            }
+
+            if (tagBytes > Access::kXgkickBufferSize - qwordOffset)
+            {
+                failReserved(0xFFFFFFFBu);
+                break;
+            }
+            xk.currentTagEnd = qwordOffset + static_cast<uint32_t>(tagBytes);
+            xk.currentTagEop = ((tagLo >> 15) & 1u) != 0u;
+            if (xk.currentTagEop)
+                xk.totalBytes = xk.currentTagEnd;
+        }
+        else
+        {
+            if (xk.copiedBytes < xk.currentTagEnd)
+            {
+                if (xk.copiedBytes > Access::kXgkickBufferSize - 16u)
+                {
+                    failReserved(0xFFFFFFFBu);
+                    break;
+                }
+                const uint32_t totalCredit = xk.cycleCredit + availCycles;
+                const uint32_t maxQwords = totalCredit / 2u;
+                const uint32_t tagRemBytes = xk.currentTagEnd - xk.copiedBytes;
+                const uint32_t tagQwords = (tagRemBytes + 15u) / 16u;
+                const uint32_t maxSafeQwords = (Access::kXgkickBufferSize - xk.copiedBytes) / 16u;
+                const uint32_t qwordsToCopy = std::min({maxQwords, tagQwords, maxSafeQwords});
+                if (qwordsToCopy == 0u)
+                {
+                    if (maxSafeQwords == 0u && maxQwords > 0u)
+                    {
+                        const uint32_t need = (xk.cycleCredit >= 2u) ? 0u : (2u - xk.cycleCredit);
+                        m_kickCycle += need;
+                        xk.cycleCredit = (xk.cycleCredit + need) - 2u;
+                        failReserved(0xFFFFFFFBu);
+                        break;
+                    }
+                    xk.cycleCredit += availCycles;
+                    m_kickCycle = targetCycle;
+                    break;
+                }
+
+                const uint32_t neededCredit = qwordsToCopy * 2u;
+                const uint32_t cyclesUsed = (neededCredit > xk.cycleCredit) ? (neededCredit - xk.cycleCredit) : 0u;
+                m_kickCycle += cyclesUsed;
+                xk.cycleCredit = (xk.cycleCredit + cyclesUsed) - neededCredit;
+
+                uint32_t dstOff = xk.copiedBytes;
+                const uint32_t rawSource = xk.sourceAddress + dstOff;
+                uint32_t src = dataMask != 0u ? (rawSource & dataMask) : (rawSource % dataSize);
+                uint32_t rem = qwordsToCopy * 16u;
+                while (rem > 0u)
+                {
+                    const uint32_t chunk = std::min(rem, dataSize - src);
+                    std::memcpy(xk.packet.data() + dstOff, m_data + src, chunk);
+                    dstOff += chunk;
+                    rem -= chunk;
+                    src = 0u;
+                }
+                xk.copiedBytes += qwordsToCopy * 16u;
+            }
+        }
+
+        if (xk.copiedBytes >= xk.currentTagEnd)
+        {
+            if (xk.currentTagEop)
+            {
+                m_state.pc = pc;
+                m_state.cycles = m_base + m_kickCycle;
+                Access::setCycle(m_vu, m_base + m_kickCycle);
+                Access::finishXgkick(m_vu);
+                if (Access::codeGeneration(m_vu) != m_generation)
+                    m_stale = true;
+                break;
+            }
+            xk.currentTagEnd = 0u;
+            xk.currentTagEop = false;
+        }
+    }
+
+    return {computeKickFinishCycle(), xk.active};
+}
+
+Run::Clock Run::finishKick(uint32_t cycle, uint32_t target, uint32_t kickFinishCycle, uint32_t pc)
+{
+    while (Access::xgkickActive(m_vu) && !m_stale)
+    {
+        if (kickFinishCycle != std::numeric_limits<uint32_t>::max() && cycle < kickFinishCycle)
+            cycle = kickFinishCycle;
+        else
+            ++cycle;
+        const SyncResult res = syncKick(cycle, pc);
+        kickFinishCycle = res.finishCycle;
+        if (!res.active)
+            break;
+    }
+    if (!m_stale && cycle < target)
+        cycle = target;
+    return {cycle, kickFinishCycle, Access::xgkickActive(m_vu)};
+}
+
 Run::Clock Run::stall(uint32_t cycle, uint32_t target, uint32_t pc, bool untilIdle)
 {
     bool kicking = true;
@@ -261,7 +544,7 @@ Run::Clock Run::stall(uint32_t cycle, uint32_t target, uint32_t pc, bool untilId
         if (kicking)
             kicking = progressKick(cycle, pc);
     }
-    return {cycle, kicking};
+    return {cycle, m_kickFinishCycle, kicking};
 }
 
 Run::PendingFlags *Run::commitFlags(PendingFlags *head, PendingFlags *tail, uint32_t upTo)
@@ -381,6 +664,12 @@ void Run::commitP(uint32_t cycle)
 
 void Run::handBack()
 {
+    if (m_kickActive && m_cycle > m_kickCycle)
+    {
+        const SyncResult res = syncKick(m_cycle, m_state.pc);
+        m_kickActive = res.active;
+        m_kickFinishCycle = res.finishCycle;
+    }
     m_flagHead = commitQ(m_flagHead, m_flagTail, m_cycle);
     commitP(m_cycle);
     m_flagHead = commitFlags(m_flagHead, m_flagTail, m_cycle);
@@ -442,6 +731,58 @@ uint32_t Run::leaveStale()
 
 uint32_t Run::end(uint32_t pc)
 {
+    if (m_kickActive && m_cycle > m_kickCycle)
+    {
+        const SyncResult res = syncKick(m_cycle, pc);
+        m_kickActive = res.active;
+        m_kickFinishCycle = res.finishCycle;
+    }
+    if (!Access::xgkickActive(m_vu) && !Access::fdiv(m_vu).valid &&
+        !Access::efu(m_vu)[0].valid && !Access::efu(m_vu)[1].valid)
+    {
+        uint32_t finalCycle = m_cycle;
+        if (m_flagHead != m_flagTail)
+        {
+            const uint32_t flagReady = m_flagTail[-1].issue + 4u;
+            if (flagReady > finalCycle)
+                finalCycle = flagReady;
+        }
+#if defined(__AVX2__)
+        __m256i maxVec = _mm256_set1_epi32(static_cast<int32_t>(finalCycle));
+        const __m256i *vfPtr = reinterpret_cast<const __m256i *>(m_vfReady.data());
+        for (size_t chunk = 0u; chunk < 16u; ++chunk)
+            maxVec = _mm256_max_epu32(maxVec, _mm256_loadu_si256(vfPtr + chunk));
+        const __m256i *viPtr = reinterpret_cast<const __m256i *>(m_viReady.data());
+        maxVec = _mm256_max_epu32(maxVec, _mm256_loadu_si256(viPtr));
+        maxVec = _mm256_max_epu32(maxVec, _mm256_loadu_si256(viPtr + 1));
+        const __m128i lo = _mm256_castsi256_si128(maxVec);
+        const __m128i hi = _mm256_extracti128_si256(maxVec, 1);
+        __m128i m128 = _mm_max_epu32(lo, hi);
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(2, 3, 0, 1)));
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(1, 0, 3, 2)));
+        finalCycle = static_cast<uint32_t>(_mm_cvtsi128_si32(m128));
+#else
+        for (uint8_t reg = 1u; reg < 32u; ++reg)
+        {
+            const auto &lanes = m_vfReady[reg];
+            for (uint32_t component = 0u; component < 4u; ++component)
+            {
+                if (lanes[component] > finalCycle)
+                    finalCycle = lanes[component];
+            }
+        }
+        for (uint8_t reg = 1u; reg < 16u; ++reg)
+        {
+            if (m_viReady[reg] > finalCycle)
+                finalCycle = m_viReady[reg];
+        }
+#endif
+        m_flagHead = commitFlags(m_flagHead, m_flagTail, finalCycle);
+        m_state.pc = pc;
+        Access::finish(m_vu, m_base + finalCycle, m_workingClip, 0u, 0, m_pairs);
+        m_finished = m_ended = true;
+        return pc;
+    }
     m_state.pc = pc;
     handBack();
     m_finished = m_ended = true;
@@ -459,7 +800,8 @@ bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t bu
         routine = find(code, codeSize, pc, program.generation());
         if (!routine)
         {
-            recordMissing(code, codeSize, pc);
+            if (Access::unit(vu) == Unit::VU1)
+                recordMissing(code, codeSize, pc, program.generation());
             program.leave(pc);
             return false;
         }

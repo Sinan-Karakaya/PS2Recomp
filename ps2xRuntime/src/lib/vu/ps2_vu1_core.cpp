@@ -8,8 +8,10 @@
 #include "ps2_vu1_capture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,18 @@
 #include <set>
 #include <tuple>
 #include <ps2_log.h>
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
+extern std::atomic<bool> g_gsFrontendTiming;
+
+std::atomic<uint64_t> g_vu1CompNanos{0};
+std::atomic<uint64_t> g_vu1CompCalls{0};
+std::atomic<uint64_t> g_vu1CompPairs{0};
+std::atomic<uint64_t> g_vu1InterpNanos{0};
+std::atomic<uint64_t> g_vu1InterpCalls{0};
+std::atomic<uint64_t> g_vu1InterpPairs{0};
 
 namespace
 {
@@ -102,9 +116,7 @@ void VU1Interpreter::reset()
     m_state.r = 0x3F800000u;
     m_cycle = 0;
     resetScheduler();
-    // VU0 resets for every micro call; VU1 only at startup, and in tests.
-    if (m_unit == Unit::VU1)
-        ps2_vu_program::forgetRoutines();
+    ps2_vu_program::forgetRoutines();
 }
 
 void VU1Interpreter::progressXgkick()
@@ -124,7 +136,10 @@ void VU1Interpreter::progressXgkick()
         }
 
         const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        const uint32_t source = (m_xgkick.sourceAddress + qwordOffset) % m_activeVuDataSize;
+        const uint32_t dataMask =
+            (m_activeVuDataSize & (m_activeVuDataSize - 1u)) == 0u ? (m_activeVuDataSize - 1u) : 0u;
+        const uint32_t rawSource = m_xgkick.sourceAddress + qwordOffset;
+        const uint32_t source = dataMask != 0u ? (rawSource & dataMask) : (rawSource % m_activeVuDataSize);
         const uint32_t firstBytes = std::min(16u, m_activeVuDataSize - source);
         std::memcpy(m_xgkick.packet.data() + qwordOffset, m_activeVuData + source, firstBytes);
         if (firstBytes < 16u)
@@ -199,7 +214,10 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
     if (m_unit != Unit::VU1 || !m_activeVuData || m_activeVuDataSize < 16u)
         return;
 
-    const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
+    const uint32_t dataMask =
+        (m_activeVuDataSize & (m_activeVuDataSize - 1u)) == 0u ? (m_activeVuDataSize - 1u) : 0u;
+    const uint32_t rawSource = qwordAddress * 16u;
+    const uint32_t sourceAddress = dataMask != 0u ? (rawSource & dataMask) : (rawSource % m_activeVuDataSize);
     // Every submitted byte is copied before use; clearing the packet buffer
     // on each kick adds 64 KiB of unrelated writes.
     m_xgkick.totalBytes = 0;
@@ -291,7 +309,19 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
                              uint32_t startPC, uint32_t top, uint32_t itop,
                              uint32_t maxCycles)
 {
-    resetScheduler();
+    if (!pipelinesPending() && !m_stopRequested)
+    {
+        m_workingClip = m_state.clip;
+        m_viBranchBackupValue = 0;
+        m_viBranchBackupReg = 0;
+        m_viBranchBackupValid = false;
+        m_pendingHaltD = false;
+        m_pendingHaltT = false;
+    }
+    else
+    {
+        resetScheduler();
+    }
     m_state.pc = startPC & microAddressMask();
     m_state.ebit = false;
     m_state.haltAfterDelaySlot = false;
@@ -395,8 +425,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeGs = &gs;
     m_activeMemory = memory;
 
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+    const unsigned int previousMxcsr = _mm_getcsr();
+    constexpr unsigned int kMxcsrVuMask = 0x6040u;
+    const bool changedRounding = (previousMxcsr & kMxcsrVuMask) != kMxcsrVuMask;
+    if (changedRounding)
+        _mm_setcsr(previousMxcsr | kMxcsrVuMask);
+#else
     const int previousRoundingMode = std::fegetround();
     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+#endif
     const uint64_t budgetEnd = m_cycle + maxCycles;
     bool programEnded = false;
     const bool trackedCode = memory != nullptr && codeSize <= kMaxDecodedPairs * 8u &&
@@ -406,16 +444,35 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         rebuildDecodedCodeCache(vuCode, codeSize, memory,
             m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration());
     commitReadyPipelines();
-    // A drained VU1 at the entry of a compiled program runs it whole.
-    if (trackedCode && m_unit == Unit::VU1 && m_useCompiledExecution &&
+    // A drained VU0 or VU1 at the entry of a compiled program runs it whole.
+    const bool timeVu1 = (m_unit == Unit::VU1) && g_gsFrontendTiming.load(std::memory_order_relaxed);
+    if (trackedCode && m_useCompiledExecution &&
         budgetEnd - m_cycle >= ps2_vu_program::kMinimumBudget && ps2_vu_program::Access::drained(*this))
     {
-        const uint64_t generation = memory->getVU1CodeGeneration();
+        const uint64_t generation = m_unit == Unit::VU1
+            ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
         if (const auto routine = ps2_vu_program::find(vuCode, codeSize, m_state.pc, generation))
+        {
+            const uint64_t compPairsBefore = timeVu1 ? m_compiledPairsExecuted : 0u;
+            const auto compStart = timeVu1 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             programEnded = ps2_vu_program::run(*this, vuCode, codeSize, budgetEnd, routine);
-        else
-            ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+            if (timeVu1)
+            {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - compStart)
+                                    .count();
+                g_vu1CompNanos.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                g_vu1CompCalls.fetch_add(1u, std::memory_order_relaxed);
+                g_vu1CompPairs.fetch_add(m_compiledPairsExecuted - compPairsBefore, std::memory_order_relaxed);
+            }
+        }
+        else if (m_unit == Unit::VU1)
+            ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc, generation);
     }
+    const bool willInterp = timeVu1 && !programEnded && m_cycle < budgetEnd && !m_stopRequested &&
+                            (m_state.pc + 8u <= codeSize);
+    const uint64_t interpPairsBefore = willInterp ? m_interpretedPairsExecuted : 0u;
+    const auto interpStart = willInterp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     while (!programEnded && m_cycle < budgetEnd && !m_stopRequested)
     {
         // advanceOneCycle already committed this boundary, including stalls.
@@ -452,6 +509,15 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (programEnded)
             break;
     }
+    if (willInterp)
+    {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - interpStart)
+                            .count();
+        g_vu1InterpNanos.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+        g_vu1InterpCalls.fetch_add(1u, std::memory_order_relaxed);
+        g_vu1InterpPairs.fetch_add(m_interpretedPairsExecuted - interpPairsBefore, std::memory_order_relaxed);
+    }
 
     if (programEnded)
     {
@@ -462,8 +528,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_pendingHaltT = false;
     }
     m_state.cycles = m_cycle;
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+    if (changedRounding)
+        _mm_setcsr((_mm_getcsr() & ~kMxcsrVuMask) | (previousMxcsr & kMxcsrVuMask));
+#else
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
+#endif
     const uint64_t pairsAfter = m_compiledPairsExecuted + m_interpretedPairsExecuted;
     if (ps2_vu_detail::profileRegions)
         ps2_vu_detail::regionCounters.total[m_unit == Unit::VU1 ? 1u : 0u] += pairsAfter - pairsBefore;

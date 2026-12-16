@@ -14,6 +14,12 @@ namespace
         uint32_t sectors = 0;
     };
 
+    struct CdReadSource
+    {
+        std::filesystem::path path;
+        uint64_t offsetBytes = 0;
+    };
+
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
     std::unordered_map<std::string, std::filesystem::path> g_cdLeafIndex;
     std::unordered_map<std::string, std::filesystem::path> g_cdLoosePathIndex;
@@ -404,40 +410,45 @@ namespace
         return true;
     }
 
-    bool readHostRange(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
+    // Pure file read: touches no g_* state, so it is safe from a worker thread.
+    // Returns 0 on success (a short read at EOF leaves the tail zeroed), -1 on failure.
+    int32_t readHostRangeInto(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
     {
         if (!dst)
         {
-            g_lastCdError = -1;
-            return false;
+            return -1;
         }
         if (byteCount == 0)
         {
-            g_lastCdError = 0;
-            return true;
+            return 0;
         }
 
         std::memset(dst, 0, byteCount);
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
         {
-            g_lastCdError = -1;
-            return false;
+            return -1;
         }
 
         file.seekg(static_cast<std::streamoff>(offsetBytes), std::ios::beg);
         if (!file.good())
         {
-            g_lastCdError = -1;
-            return false;
+            return -1;
         }
 
         file.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(byteCount));
-        g_lastCdError = 0;
-        return true;
+        return 0;
     }
 
-    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    bool readHostRange(const std::filesystem::path &path, uint64_t offsetBytes, uint8_t *dst, size_t byteCount)
+    {
+        const int32_t result = readHostRangeInto(path, offsetBytes, dst, byteCount);
+        g_lastCdError = result;
+        return result == 0;
+    }
+
+    // Resolves an LBN range to a host file and byte offset without reading file data.
+    bool planCdRead(uint32_t lbn, uint32_t sectors, CdReadSource &out)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
@@ -448,8 +459,9 @@ namespace
             }
 
             const uint64_t relativeLbn = static_cast<uint64_t>(lbn - entry.baseLbn);
-            const uint64_t offset = relativeLbn * kCdSectorSize;
-            return readHostRange(entry.hostPath, offset, dst, byteCount);
+            out.path = entry.hostPath;
+            out.offsetBytes = relativeLbn * kCdSectorSize;
+            return true;
         }
 
         const std::filesystem::path cdImage = getCdImagePath();
@@ -467,8 +479,9 @@ namespace
                 }
             }
 
-            const uint64_t offset = static_cast<uint64_t>(lbn) * kCdSectorSize;
-            return readHostRange(cdImage, offset, dst, byteCount);
+            out.path = cdImage;
+            out.offsetBytes = static_cast<uint64_t>(lbn) * kCdSectorSize;
+            return true;
         }
 
         std::cerr << "sceCdRead unresolved LBN 0x" << std::hex << lbn
@@ -476,6 +489,16 @@ namespace
                   << " (no mapped file and no configured CD image)" << std::endl;
         g_lastCdError = -1;
         return false;
+    }
+
+    bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    {
+        CdReadSource source;
+        if (!planCdRead(lbn, sectors, source))
+        {
+            return false;
+        }
+        return readHostRange(source.path, source.offsetBytes, dst, byteCount);
     }
 
     bool isResolvableCdLbn(uint32_t lbn)

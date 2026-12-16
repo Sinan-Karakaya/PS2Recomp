@@ -1,4 +1,9 @@
 #include <array>
+#include <cstring>
+
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -251,13 +256,328 @@ namespace GSMem
     void WriteRunCT32(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
                       const u8* src, u32 count)
     {
-        WriteRun32<C32>(PageTableC32, data, bp, bw, dsax, rowEnd, x, y, src, count);
+        if (count == 0u)
+            return;
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 64u;
+        constexpr u32 kPageH = 32u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 4u;
+
+        const u32 safeBw = bw > 0u ? bw : 1u;
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = safeBw;
+
+        while (count > 0u)
+        {
+            const u32 rowAvail = rowEnd - x;
+            u32 rowCount = count < rowAvail ? count : rowAvail;
+            count -= rowCount;
+
+            const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+            const auto& row = PageTableC32[block][y % kPageH];
+            u32 page = pageRowBase + x / kPageW;
+            u32 xInPage = x % kPageW;
+
+            while (rowCount > 0u)
+            {
+                const u32 pageLeft = kPageW - xInPage;
+                const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
+                const u32 pageAddress = page * kPixelsPerPage;
+                u32 i = 0u;
+
+                if (i < segment && (xInPage & 1u) != 0u)
+                {
+                    const u32 byteAddress = ((pageAddress + row[xInPage]) * 4u) & kAddressMask;
+                    std::memcpy(data + byteAddress, src, 4u);
+                    src += 4u;
+                    ++i;
+                    ++xInPage;
+                }
+
+                while (i + 2u <= segment && (xInPage & 7u) != 0u)
+                {
+                    const u32 firstPixel = pageAddress + row[xInPage];
+                    if ((firstPixel + 2u) * 4u > u32(MEMORY_SIZE))
+                        break;
+                    std::memcpy(data + firstPixel * 4u, src, 8u);
+                    src += 8u;
+                    i += 2u;
+                    xInPage += 2u;
+                }
+
+                while (i + 8u <= segment && (xInPage & 7u) == 0u)
+                {
+                    const u32 firstPixel = pageAddress + row[xInPage];
+                    if ((firstPixel + 14u) * 4u > u32(MEMORY_SIZE))
+                        break;
+                    u8* base = data + firstPixel * 4u;
+                    std::memcpy(base + 0u, src + 0u, 8u);
+                    std::memcpy(base + 16u, src + 8u, 8u);
+                    std::memcpy(base + 32u, src + 16u, 8u);
+                    std::memcpy(base + 48u, src + 24u, 8u);
+                    src += 32u;
+                    i += 8u;
+                    xInPage += 8u;
+                }
+
+                while (i + 2u <= segment)
+                {
+                    const u32 firstPixel = pageAddress + row[xInPage];
+                    if ((firstPixel + 2u) * 4u > u32(MEMORY_SIZE))
+                        break;
+                    std::memcpy(data + firstPixel * 4u, src, 8u);
+                    src += 8u;
+                    i += 2u;
+                    xInPage += 2u;
+                }
+
+                for (; i < segment; ++i)
+                {
+                    const u32 byteAddress = ((pageAddress + row[xInPage]) * 4u) & kAddressMask;
+                    std::memcpy(data + byteAddress, src, 4u);
+                    src += 4u;
+                    ++xInPage;
+                }
+
+                if (xInPage == kPageW)
+                {
+                    xInPage = 0u;
+                    ++page;
+                }
+                rowCount -= segment;
+            }
+
+            x = dsax;
+            ++y;
+        }
     }
 
     void WriteRunZ32(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
                      const u8* src, u32 count)
     {
         WriteRun32<Z32>(PageTableZ32, data, bp, bw, dsax, rowEnd, x, y, src, count);
+    }
+
+    namespace
+    {
+        template <typename TableT>
+        inline void WriteRun16Impl(const TableT& table, u8* data, u32 bp, u32 bw, u32 dsax,
+                                   u32 rowEnd, u32 x, u32 y, const u8* src, u32 count)
+        {
+            if (count == 0u)
+                return;
+            constexpr u32 kBlocksPerPage = 32u;
+            constexpr u32 kPageW = 64u;
+            constexpr u32 kPageH = 64u;
+            constexpr u32 kPixelsPerPage = kPageW * kPageH;
+            constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 2u;
+
+            const u32 basePage = bp / kBlocksPerPage;
+            const u32 block = bp % kBlocksPerPage;
+            const u32 pagesPerRow = (bw * 64u) / kPageW;
+
+            while (count > 0u)
+            {
+                const u32 rowAvail = rowEnd - x;
+                u32 rowCount = count < rowAvail ? count : rowAvail;
+                count -= rowCount;
+
+                const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+                const auto& row = table[block][y % kPageH];
+                u32 page = pageRowBase + x / kPageW;
+                u32 xInPage = x % kPageW;
+
+                while (rowCount > 0u)
+                {
+                    const u32 pageLeft = kPageW - xInPage;
+                    const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
+                    const u32 pageAddress = page * kPixelsPerPage;
+                    for (u32 i = 0u; i < segment; ++i)
+                    {
+                        const u32 byteAddress = ((pageAddress + row[xInPage + i]) * 2u) & kAddressMask;
+                        std::memcpy(data + byteAddress, src, 2u);
+                        src += 2u;
+                    }
+                    xInPage += segment;
+                    if (xInPage == kPageW)
+                    {
+                        xInPage = 0u;
+                        ++page;
+                    }
+                    rowCount -= segment;
+                }
+
+                x = dsax;
+                ++y;
+            }
+        }
+    }
+
+    void WriteRunCT16(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                      const u8* src, u32 count)
+    {
+        WriteRun16Impl(PageTableC16, data, bp, bw, dsax, rowEnd, x, y, src, count);
+    }
+
+    void WriteRunCT16S(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                       const u8* src, u32 count)
+    {
+        WriteRun16Impl(PageTableC16S, data, bp, bw, dsax, rowEnd, x, y, src, count);
+    }
+
+    void WriteRunP8(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                    const u8* src, u32 count)
+    {
+        if (count == 0u)
+            return;
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 128u;
+        constexpr u32 kPageH = 64u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 1u;
+
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = (bw * 64u) / kPageW;
+
+        while (count > 0u)
+        {
+            const u32 rowAvail = rowEnd - x;
+            u32 rowCount = count < rowAvail ? count : rowAvail;
+            count -= rowCount;
+
+            const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+            const auto& row = PageTableP8[block][y % kPageH];
+            u32 page = pageRowBase + x / kPageW;
+            u32 xInPage = x % kPageW;
+
+            while (rowCount > 0u)
+            {
+                const u32 pageLeft = kPageW - xInPage;
+                const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
+                const u32 pageAddress = page * kPixelsPerPage;
+                for (u32 i = 0u; i < segment; ++i)
+                    data[(pageAddress + row[xInPage + i]) & kAddressMask] = *src++;
+                xInPage += segment;
+                if (xInPage == kPageW)
+                {
+                    xInPage = 0u;
+                    ++page;
+                }
+                rowCount -= segment;
+            }
+
+            x = dsax;
+            ++y;
+        }
+    }
+
+    void WriteRunP8H(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                     const u8* src, u32 count)
+    {
+        if (count == 0u)
+            return;
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 64u;
+        constexpr u32 kPageH = 32u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 1u;
+
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = (bw * 64u) / kPageW;
+
+        while (count > 0u)
+        {
+            const u32 rowAvail = rowEnd - x;
+            u32 rowCount = count < rowAvail ? count : rowAvail;
+            count -= rowCount;
+
+            const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+            const auto& row = PageTableC32[block][y % kPageH];
+            u32 page = pageRowBase + x / kPageW;
+            u32 xInPage = x % kPageW;
+
+            while (rowCount > 0u)
+            {
+                const u32 pageLeft = kPageW - xInPage;
+                const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
+                const u32 pageAddress = page * kPixelsPerPage;
+                for (u32 i = 0u; i < segment; ++i)
+                    data[((pageAddress + row[xInPage + i]) * 4u + 3u) & kAddressMask] = *src++;
+                xInPage += segment;
+                if (xInPage == kPageW)
+                {
+                    xInPage = 0u;
+                    ++page;
+                }
+                rowCount -= segment;
+            }
+
+            x = dsax;
+            ++y;
+        }
+    }
+
+    void WriteRunP4(u8* data, u32 bp, u32 bw, u32 dsax, u32 rowEnd, u32 x, u32 y,
+                    const u8* src, u32 count)
+    {
+        if (count == 0u)
+            return;
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 128u;
+        constexpr u32 kPageH = 128u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 1u;
+
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = (bw * 64u) / kPageW;
+        u32 pixIdx = 0u;
+        u8 curByte = 0u;
+
+        while (count > 0u)
+        {
+            const u32 rowAvail = rowEnd - x;
+            u32 rowCount = count < rowAvail ? count : rowAvail;
+            count -= rowCount;
+
+            const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+            const auto& row = PageTableP4[block][y % kPageH];
+            u32 page = pageRowBase + x / kPageW;
+            u32 xInPage = x % kPageW;
+
+            while (rowCount > 0u)
+            {
+                const u32 pageLeft = kPageW - xInPage;
+                const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
+                const u32 pageAddress = page * kPixelsPerPage;
+                for (u32 i = 0u; i < segment; ++i)
+                {
+                    if ((pixIdx & 1u) == 0u)
+                        curByte = *src++;
+                    const u8 nibble = (pixIdx & 1u) == 0u ? (curByte & 0x0Fu)
+                                                          : static_cast<u8>((curByte >> 4u) & 0x0Fu);
+                    ++pixIdx;
+                    const u32 pixel = pageAddress + row[xInPage + i];
+                    const u32 byteAddress = (pixel >> 1u) & kAddressMask;
+                    const u32 shift = (pixel & 1u) << 2u;
+                    data[byteAddress] = static_cast<u8>((data[byteAddress] & ~(0x0Fu << shift)) | (nibble << shift));
+                }
+                xInPage += segment;
+                if (xInPage == kPageW)
+                {
+                    xInPage = 0u;
+                    ++page;
+                }
+                rowCount -= segment;
+            }
+
+            x = dsax;
+            ++y;
+        }
     }
 
     void WriteCT24(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
@@ -441,7 +761,109 @@ namespace GSMem
 
     void ReadRowCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
     {
-        ReadRowImpl<C32PageLookupTable, 64, 32, 4>(PageTableC32, data, bp, bw, x, y, count, dst);
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 64u;
+        constexpr u32 kPageH = 32u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 4u;
+
+        const u32 safeBw = bw > 0u ? bw : 1u;
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = safeBw;
+        const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+        const auto& row = PageTableC32[block][y % kPageH];
+
+        u32 page = pageRowBase + x / kPageW;
+        u32 xInPage = x % kPageW;
+        while (count > 0u)
+        {
+            const u32 segment = count < (kPageW - xInPage) ? count : (kPageW - xInPage);
+            const u32 pageAddress = page * kPixelsPerPage;
+            u32 i = 0u;
+
+            if (i < segment && (xInPage & 1u) != 0u)
+            {
+                const u32 byteAddress = ((pageAddress + row[xInPage]) * 4u) & kAddressMask;
+                std::memcpy(dst, data + byteAddress, 4u);
+                dst += 4u;
+                ++i;
+                ++xInPage;
+            }
+
+            while (i + 2u <= segment && (xInPage & 7u) != 0u)
+            {
+                const u32 firstPixel = pageAddress + row[xInPage];
+                if ((firstPixel + 2u) * 4u > u32(MEMORY_SIZE))
+                    break;
+                std::memcpy(dst, data + firstPixel * 4u, 8u);
+                dst += 8u;
+                i += 2u;
+                xInPage += 2u;
+            }
+
+            while (i + 8u <= segment && (xInPage & 7u) == 0u)
+            {
+                const u32 firstPixel = pageAddress + row[xInPage];
+                if ((firstPixel + 14u) * 4u > u32(MEMORY_SIZE))
+                    break;
+                const u8* base = data + firstPixel * 4u;
+#if defined(_M_X64) || defined(__SSE2__)
+                const __m128i p01 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(base + 0u));
+                const __m128i p23 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(base + 16u));
+                const __m128i p45 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(base + 32u));
+                const __m128i p67 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(base + 48u));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 0u), _mm_unpacklo_epi64(p01, p23));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16u), _mm_unpacklo_epi64(p45, p67));
+#else
+                std::memcpy(dst + 0u, base + 0u, 8u);
+                std::memcpy(dst + 8u, base + 16u, 8u);
+                std::memcpy(dst + 16u, base + 32u, 8u);
+                std::memcpy(dst + 24u, base + 48u, 8u);
+#endif
+                dst += 32u;
+                i += 8u;
+                xInPage += 8u;
+            }
+
+            while (i + 2u <= segment)
+            {
+                const u32 firstPixel = pageAddress + row[xInPage];
+                if ((firstPixel + 2u) * 4u > u32(MEMORY_SIZE))
+                    break;
+                std::memcpy(dst, data + firstPixel * 4u, 8u);
+                dst += 8u;
+                i += 2u;
+                xInPage += 2u;
+            }
+
+            for (; i < segment; ++i)
+            {
+                const u32 byteAddress = ((pageAddress + row[xInPage]) * 4u) & kAddressMask;
+                std::memcpy(dst, data + byteAddress, 4u);
+                dst += 4u;
+                ++xInPage;
+            }
+
+            if (xInPage == kPageW)
+            {
+                xInPage = 0u;
+                ++page;
+            }
+            count -= segment;
+        }
+    }
+
+    void ReadRowCT16(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
+    {
+        const u32 safeBw = bw > 0u ? bw : 1u;
+        ReadRowImpl<C16PageLookupTable, 64, 64, 2>(PageTableC16, data, bp, safeBw, x, y, count, dst);
+    }
+
+    void ReadRowCT16S(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
+    {
+        const u32 safeBw = bw > 0u ? bw : 1u;
+        ReadRowImpl<C16SPageLookupTable, 64, 64, 2>(PageTableC16S, data, bp, safeBw, x, y, count, dst);
     }
 
     void ReadRowZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
@@ -452,6 +874,44 @@ namespace GSMem
     void ReadRowP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
     {
         ReadRowImpl<P8PageLookupTable, 128, 64, 1>(PageTableP8, data, bp, bw, x, y, count, dst);
+    }
+
+    void ReadRowP4(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 count, u8* dst)
+    {
+        constexpr u32 kBlocksPerPage = 32u;
+        constexpr u32 kPageW = 128u;
+        constexpr u32 kPageH = 128u;
+        constexpr u32 kPixelsPerPage = kPageW * kPageH;
+        constexpr u32 kAddressMask = u32(MEMORY_SIZE) - 1u;
+
+        const u32 safeBw = bw > 0u ? bw : 1u;
+        const u32 basePage = bp / kBlocksPerPage;
+        const u32 block = bp % kBlocksPerPage;
+        const u32 pagesPerRow = (safeBw * 64u) / kPageW;
+        const u32 pageRowBase = basePage + (y / kPageH) * pagesPerRow;
+        const auto& row = PageTableP4[block][y % kPageH];
+
+        u32 page = pageRowBase + x / kPageW;
+        u32 xInPage = x % kPageW;
+        while (count > 0u)
+        {
+            const u32 segment = count < (kPageW - xInPage) ? count : (kPageW - xInPage);
+            const u32 pageAddress = page * kPixelsPerPage;
+            for (u32 i = 0u; i < segment; ++i)
+            {
+                const u32 pixel = pageAddress + row[xInPage + i];
+                const u32 byteAddress = (pixel >> 1u) & kAddressMask;
+                const u32 shift = (pixel & 1u) << 2u;
+                *dst++ = static_cast<u8>((data[byteAddress] >> shift) & 0x0Fu);
+            }
+            xInPage += segment;
+            if (xInPage == kPageW)
+            {
+                xInPage = 0u;
+                ++page;
+            }
+            count -= segment;
+        }
     }
 }
 

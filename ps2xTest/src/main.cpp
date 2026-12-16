@@ -7,6 +7,7 @@ void register_r5900_decoder_tests();
 void register_elf_analyzer_tests();
 void register_pad_input_tests();
 void register_ps2_runtime_io_tests();
+void register_ps2_cd_drive_tests();
 void register_ps2_runtime_kernel_tests();
 void register_ps2_runtime_interrupt_tests();
 void register_ee_fiber_tests();
@@ -33,6 +34,7 @@ int main()
     register_elf_analyzer_tests();
     register_pad_input_tests();
     register_ps2_runtime_io_tests();
+    register_ps2_cd_drive_tests();
     register_ps2_runtime_kernel_tests();
     register_ps2_runtime_interrupt_tests();
     register_ee_fiber_tests();

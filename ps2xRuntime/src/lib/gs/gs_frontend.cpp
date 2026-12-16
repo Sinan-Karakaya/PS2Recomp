@@ -766,6 +766,7 @@ std::atomic<bool> g_gsFrontendTiming{false};
 // chain per 16x16 tile, so without a separate counter they are invisible.
 std::atomic<uint64_t> g_gsUploadNativeNanos{0};
 std::atomic<uint64_t> g_gsUploadNativeCount{0};
+std::atomic<uint64_t> g_gsFrontendCulledZero{0};
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
@@ -1728,10 +1729,102 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
-        recordDrawDebugEventUnlocked(needed);
+        bool culled = false;
+        if (m_debugHistoryPaused)
+        {
+            const GSContext &ctx = m_ctx[m_prim.ctxt ? 1 : 0];
+            if (ctx.scissor.x0 > ctx.scissor.x1 || ctx.scissor.y0 > ctx.scissor.y1)
+            {
+                culled = true;
+            }
+            else if (needed == 3)
+            {
+                const GSVertex &v0 = m_vtxQueue[0];
+                const GSVertex &v1 = m_vtxQueue[1];
+                const GSVertex &v2 = m_vtxQueue[2];
+                if ((v0.x == v1.x && v0.y == v1.y) ||
+                    (v1.x == v2.x && v1.y == v2.y) ||
+                    (v0.x == v2.x && v0.y == v2.y))
+                {
+                    culled = true;
+                }
+                else if (std::isfinite(v0.x) && std::isfinite(v0.y) &&
+                         std::isfinite(v1.x) && std::isfinite(v1.y) &&
+                         std::isfinite(v2.x) && std::isfinite(v2.y))
+                {
+                    const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+                    const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+                    const float minX = std::min({v0.x, v1.x, v2.x}) - ofx;
+                    const float maxX = std::max({v0.x, v1.x, v2.x}) - ofx;
+                    const float minY = std::min({v0.y, v1.y, v2.y}) - ofy;
+                    const float maxY = std::max({v0.y, v1.y, v2.y}) - ofy;
+                    if (maxX < static_cast<float>(ctx.scissor.x0) ||
+                        minX > static_cast<float>(ctx.scissor.x1) + 1.0f ||
+                        maxY < static_cast<float>(ctx.scissor.y0) ||
+                        minY > static_cast<float>(ctx.scissor.y1) + 1.0f)
+                    {
+                        culled = true;
+                    }
+                }
+            }
+            else if (m_prim.type == GS_PRIM_SPRITE && needed == 2)
+            {
+                // Cull only when both rules reject: the integer rule mirrors GSCpuBackend::DrawSprite (zero-size sprites draw one row/column),
+                // and the fractional rule keeps sub-pixel edges that a fractional-coordinate backend (SDL GPU) still covers.
+                const GSVertex &v0 = m_vtxQueue[0];
+                const GSVertex &v1 = m_vtxQueue[1];
+                if (std::isfinite(v0.x) && std::isfinite(v0.y) && std::isfinite(v1.x) && std::isfinite(v1.y))
+                {
+                    const int ofx = ctx.xyoffset.ofx >> 4;
+                    const int ofy = ctx.xyoffset.ofy >> 4;
+                    int x0 = static_cast<int>(v0.x) - ofx;
+                    int y0 = static_cast<int>(v0.y) - ofy;
+                    int x1 = static_cast<int>(v1.x) - ofx;
+                    int y1 = static_cast<int>(v1.y) - ofy;
+                    if (x0 > x1)
+                        std::swap(x0, x1);
+                    if (y0 > y1)
+                        std::swap(y0, y1);
+                    const int xEnd = x0 + std::max(1, x1 - x0) - 1;
+                    const int yEnd = y0 + std::max(1, y1 - y0) - 1;
+                    const bool integerRejects = xEnd < ctx.scissor.x0 || x0 > ctx.scissor.x1 ||
+                                                yEnd < ctx.scissor.y0 || y0 > ctx.scissor.y1;
+
+                    const float ofxF = static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+                    const float ofyF = static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+                    const float fx0 = v0.x - ofxF;
+                    const float fy0 = v0.y - ofyF;
+                    const float fx1 = v1.x - ofxF;
+                    const float fy1 = v1.y - ofyF;
+                    const bool fractionalRejects =
+                        std::max(fx0, fx1) <= static_cast<float>(ctx.scissor.x0) ||
+                        std::min(fx0, fx1) >= static_cast<float>(ctx.scissor.x1) + 1.0f ||
+                        std::max(fy0, fy1) <= static_cast<float>(ctx.scissor.y0) ||
+                        std::min(fy0, fy1) >= static_cast<float>(ctx.scissor.y1) + 1.0f;
+
+                    if (integerRejects && fractionalRejects)
+                    {
+                        culled = true;
+                    }
+                }
+            }
+        }
+        if (culled)
+        {
+            if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+            {
+                static thread_local uint32_t s_cullBatch = 0u;
+                if ((++s_cullBatch & 63u) == 0u)
+                    g_gsFrontendCulledZero.fetch_add(64u, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(needed);
+            updatePreferredDisplaySourceForDraw(batch);
+            m_backend->Submit(batch);
+            recordDrawDebugEventUnlocked(needed);
+        }
     }
 
     switch (m_prim.type)

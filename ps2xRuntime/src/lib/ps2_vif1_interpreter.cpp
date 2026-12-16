@@ -1,6 +1,23 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
+
+extern std::atomic<bool> g_ps2Vu1StageAsync;
+extern std::mutex g_ps2Path3MaskMutex;
+extern std::atomic<bool> g_gsFrontendTiming;
+
+std::atomic<uint64_t> g_vif1UnpackNanos{0};
+std::atomic<uint64_t> g_vif1UnpackFastCalls{0};
+std::atomic<uint64_t> g_vif1UnpackSlowCalls{0};
+std::atomic<uint64_t> g_vif1MpgCalls{0};
+std::atomic<uint64_t> g_vif1MpgSameCalls{0};
 
 enum VIFCmd : uint8_t
 {
@@ -42,6 +59,56 @@ namespace
             return 0u;
 
         return static_cast<uint32_t>(tagLo & 0x7FFFu);
+    }
+
+    inline uint32_t extend16Lane(uint16_t raw, bool zeroExtend)
+    {
+        return zeroExtend
+            ? static_cast<uint32_t>(raw)
+            : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+    }
+
+    inline uint32_t extend8Lane(uint8_t raw, bool zeroExtend)
+    {
+        return zeroExtend
+            ? static_cast<uint32_t>(raw)
+            : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+    }
+
+    inline void extend16x4(const uint8_t *src, bool zeroExtend, uint8_t *dst)
+    {
+#if defined(__AVX2__) || defined(__SSE4_1__)
+        const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
+        const __m128i vec = zeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), vec);
+#else
+        uint16_t raw[4];
+        std::memcpy(raw, src, sizeof(raw));
+        uint32_t out[4] = {
+            extend16Lane(raw[0], zeroExtend),
+            extend16Lane(raw[1], zeroExtend),
+            extend16Lane(raw[2], zeroExtend),
+            extend16Lane(raw[3], zeroExtend)};
+        std::memcpy(dst, out, sizeof(out));
+#endif
+    }
+
+    inline void extend8x4(const uint8_t *src, bool zeroExtend, uint8_t *dst)
+    {
+#if defined(__AVX2__) || defined(__SSE4_1__)
+        uint32_t raw4 = 0u;
+        std::memcpy(&raw4, src, sizeof(raw4));
+        const __m128i raw = _mm_cvtsi32_si128(static_cast<int>(raw4));
+        const __m128i vec = zeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), vec);
+#else
+        uint32_t out[4] = {
+            extend8Lane(src[0], zeroExtend),
+            extend8Lane(src[1], zeroExtend),
+            extend8Lane(src[2], zeroExtend),
+            extend8Lane(src[3], zeroExtend)};
+        std::memcpy(dst, out, sizeof(out));
+#endif
     }
 }
 
@@ -327,9 +394,16 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         else if (opcode == VIF_MSKPATH3)
         {
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
-            const bool wasMasked = m_path3Masked;
-            m_path3Masked = (imm & 0x8000u) != 0u;
-            if (wasMasked && !m_path3Masked)
+            bool unmasked = false;
+            {
+                std::unique_lock<std::mutex> maskLock(g_ps2Path3MaskMutex, std::defer_lock);
+                if (g_ps2Vu1StageAsync.load(std::memory_order_acquire))
+                    maskLock.lock();
+                const bool wasMasked = m_path3Masked;
+                m_path3Masked = (imm & 0x8000u) != 0u;
+                unmasked = wasMasked && !m_path3Masked;
+            }
+            if (unmasked)
                 flushMaskedPath3Packets();
             continue;
         }
@@ -424,8 +498,22 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
-                    markVU1CodeModified();
+                    if (m_vu1WriteBarrier)
+                    {
+                        m_vu1WriteBarrier(kVu1BarrierAll);
+                    }
+                    const bool unchanged = (std::memcmp(m_vu1Code + destAddr, data + pos, copyBytes) == 0);
+                    if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+                    {
+                        g_vif1MpgCalls.fetch_add(1u, std::memory_order_relaxed);
+                        if (unchanged)
+                            g_vif1MpgSameCalls.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    if (!unchanged)
+                    {
+                        std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                        markVU1CodeModified();
+                    }
                 }
             }
             pos += mpgBytes;
@@ -544,7 +632,220 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
+                if (m_vu1WriteBarrier)
+                {
+                    // Tops-relative UNPACK targets the buffer the next MSCAL will
+                    // read; absolute writes can hit either buffer.
+                    static const bool barrierAll = std::getenv("DQ8_VU1_BARRIER_ALL") != nullptr;
+                    m_vu1WriteBarrier((!barrierAll && (imm & 0x8000u) != 0u)
+                                          ? (vif1_regs.tops & 0x3FFu)
+                                          : kVu1BarrierAll);
+                }
+                const bool timedUnpack = g_gsFrontendTiming.load(std::memory_order_relaxed);
+                struct UnpackTimer
+                {
+                    bool active;
+                    bool fast = false;
+                    std::chrono::steady_clock::time_point start;
+                    ~UnpackTimer()
+                    {
+                        if (!active)
+                            return;
+                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count();
+                        g_vif1UnpackNanos.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                        (fast ? g_vif1UnpackFastCalls : g_vif1UnpackSlowCalls).fetch_add(1u, std::memory_order_relaxed);
+                    }
+                } unpackTimer{timedUnpack, false,
+                              timedUnpack ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{}};
+
                 const uint8_t *srcBase = data + pos;
+                const uint32_t mode = vif1_regs.mode & 3u;
+                if (!maskEnable && mode == 0u && (cl == wl || wl == 1u))
+                {
+                    const uint32_t stride = (cl == wl) ? 1u : cl;
+                    if (vl == 0u && vn == 3u)
+                    {
+                        if (stride == 1u)
+                        {
+                            const uint32_t maxVec = PS2_VU1_DATA_SIZE / 16u;
+                            const uint32_t firstCount = std::min(writeVectorCount, maxVec - vuAddr);
+                            std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, firstCount * 16u);
+                            if (firstCount < writeVectorCount)
+                            {
+                                const uint32_t remCount = std::min(writeVectorCount - firstCount, maxVec);
+                                std::memcpy(m_vu1Data, srcBase + firstCount * 16u, remCount * 16u);
+                            }
+                        }
+                        else
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                                std::memcpy(m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u, srcBase + i * 16u, 16u);
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 0u && (vn == 1u || vn == 2u))
+                    {
+                        const uint32_t copyBytes = (vn == 1u) ? 8u : 12u;
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint32_t destOff = ((vuAddr + i * stride) & 0x3FFu) * 16u;
+                            std::memcpy(m_vu1Data + destOff, srcBase + i * copyBytes, copyBytes);
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 1u && vn == 3u)
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            extend16x4(srcBase + i * 8u, zeroExtend,
+                                       m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u);
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 1u && vn == 2u)
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            uint16_t raw[3];
+                            std::memcpy(raw, srcBase + i * 6u, sizeof(raw));
+                            const uint32_t dst[3] = {
+                                extend16Lane(raw[0], zeroExtend),
+                                extend16Lane(raw[1], zeroExtend),
+                                extend16Lane(raw[2], zeroExtend)};
+                            std::memcpy(m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u, dst, sizeof(dst));
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 1u && vn == 1u)
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            uint16_t raw[2];
+                            std::memcpy(raw, srcBase + i * 4u, sizeof(raw));
+                            const uint32_t dst[2] = {
+                                extend16Lane(raw[0], zeroExtend),
+                                extend16Lane(raw[1], zeroExtend)};
+                            std::memcpy(m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u, dst, sizeof(dst));
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 2u && vn == 3u)
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            extend8x4(srcBase + i * 4u, zeroExtend,
+                                      m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u);
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (vl == 2u && vn == 2u)
+                    {
+                        for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                        {
+                            const uint8_t *raw = srcBase + i * 3u;
+                            const uint32_t dst[3] = {
+                                extend8Lane(raw[0], zeroExtend),
+                                extend8Lane(raw[1], zeroExtend),
+                                extend8Lane(raw[2], zeroExtend)};
+                            std::memcpy(m_vu1Data + ((vuAddr + i * stride) & 0x3FFu) * 16u, dst, sizeof(dst));
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                }
+                else if (maskEnable && mode == 0u && cl >= 1u && wl == 1u)
+                {
+                    const uint32_t mByte = vif1_regs.mask & 0xFFu;
+                    if (mByte == 0x40u && vn == 2u && vl <= 2u)
+                    {
+                        const uint32_t row3 = vif1_regs.row[3];
+                        if (vl == 0u)
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                uint32_t dst[4];
+                                std::memcpy(dst, srcBase + i * 12u, 12u);
+                                dst[3] = row3;
+                                std::memcpy(m_vu1Data + ((vuAddr + i * cl) & 0x3FFu) * 16u, dst, sizeof(dst));
+                            }
+                        }
+                        else if (vl == 1u)
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                uint16_t raw[3];
+                                std::memcpy(raw, srcBase + i * 6u, sizeof(raw));
+                                const uint32_t dst[4] = {
+                                    extend16Lane(raw[0], zeroExtend),
+                                    extend16Lane(raw[1], zeroExtend),
+                                    extend16Lane(raw[2], zeroExtend),
+                                    row3};
+                                std::memcpy(m_vu1Data + ((vuAddr + i * cl) & 0x3FFu) * 16u, dst, sizeof(dst));
+                            }
+                        }
+                        else
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                const uint8_t *raw = srcBase + i * 3u;
+                                const uint32_t dst[4] = {
+                                    extend8Lane(raw[0], zeroExtend),
+                                    extend8Lane(raw[1], zeroExtend),
+                                    extend8Lane(raw[2], zeroExtend),
+                                    row3};
+                                std::memcpy(m_vu1Data + ((vuAddr + i * cl) & 0x3FFu) * 16u, dst, sizeof(dst));
+                            }
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                    if (mByte == 0x50u && vn == 1u && vl <= 1u)
+                    {
+                        const uint32_t row2 = vif1_regs.row[2];
+                        const uint32_t row3 = vif1_regs.row[3];
+                        if (vl == 0u)
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                uint32_t dst[4];
+                                std::memcpy(dst, srcBase + i * 8u, 8u);
+                                dst[2] = row2;
+                                dst[3] = row3;
+                                std::memcpy(m_vu1Data + ((vuAddr + i * cl) & 0x3FFu) * 16u, dst, sizeof(dst));
+                            }
+                        }
+                        else
+                        {
+                            for (uint32_t i = 0u; i < writeVectorCount; ++i)
+                            {
+                                uint16_t raw[2];
+                                std::memcpy(raw, srcBase + i * 4u, sizeof(raw));
+                                const uint32_t dst[4] = {
+                                    extend16Lane(raw[0], zeroExtend),
+                                    extend16Lane(raw[1], zeroExtend),
+                                    row2,
+                                    row3};
+                                std::memcpy(m_vu1Data + ((vuAddr + i * cl) & 0x3FFu) * 16u, dst, sizeof(dst));
+                            }
+                        }
+                        unpackTimer.fast = true;
+                        pos += totalBytes;
+                        continue;
+                    }
+                }
                 uint32_t srcIndex = 0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {
