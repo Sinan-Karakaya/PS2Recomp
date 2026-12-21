@@ -133,6 +133,7 @@ struct GuestThread
     // call and must be resumed, not re-entered from the saved pc.
     std::unique_ptr<EeFiber> fiber;
     bool inGuestCall = false;
+    bool topInvocationStarted = false;
 
     [[nodiscard]] R5900Context &activeContext()
     {
@@ -452,6 +453,7 @@ public:
     void setHostSpeed(double speed);
     [[nodiscard]] bool hostPaused() const;
     [[nodiscard]] double hostSpeed() const;
+    [[nodiscard]] std::chrono::steady_clock::time_point hostPacingNow() const { return pacingNow(); }
 
 #if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
     void setSavestateSafeMode(bool enabled) noexcept { m_savestateSafeMode = enabled; }

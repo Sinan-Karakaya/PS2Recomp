@@ -646,5 +646,52 @@ void register_ps2_runtime_interrupt_tests()
 
             cleanupRuntime(env);
         });
+
+        tc.Run("queued invocations execute strictly FIFO across multi-item batches", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+
+            constexpr uint32_t kFifoMainPc = 0x00160600u;
+            constexpr uint32_t kFifoCbPc = 0x00160610u;
+            static std::vector<uint32_t> s_fifoOrder;
+            s_fifoOrder.clear();
+
+            env.runtime.registerFunction(kFifoMainPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                EeScheduler &sched = runtime->eeScheduler();
+                for (uint32_t i = 0u; i < 6u; ++i)
+                {
+                    GuestInvocation inv{};
+                    inv.kind = GuestInvocationKind::RpcCallback;
+                    inv.context = *ctx;
+                    inv.context.pc = kFifoCbPc;
+                    setRegU32(inv.context, 4, i);
+                    setRegU32(inv.context, 29, 0u);
+                    setRegU32(inv.context, 31, 0u);
+                    sched.queueInvocation(std::move(inv));
+                }
+                ctx->pc = 0u;
+            });
+            env.runtime.registerFunction(kFifoCbPc, [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                s_fifoOrder.push_back(::getRegU32(ctx, 4));
+                ctx->pc = 0u;
+                if (s_fifoOrder.size() == 6u)
+                {
+                    runtime->requestStop();
+                }
+            });
+
+            R5900Context mainContext{};
+            mainContext.pc = kFifoMainPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<uint32_t> expected{0u, 1u, 2u, 3u, 4u, 5u};
+            t.IsTrue(s_fifoOrder == expected,
+                     "queued invocations should execute in strict FIFO order without LIFO reversal");
+            cleanupRuntime(env);
+        });
     });
 }

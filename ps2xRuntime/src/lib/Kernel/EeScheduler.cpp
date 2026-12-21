@@ -560,12 +560,16 @@ void EeScheduler::run()
             continue;
         }
 
-        // Invocations nest onto the running thread, so a callback storm stacks
-        // them faster than they retire -- DQ8's movie streaming reached depth 13
-        // and exhausted the stack pool. Past this the rest simply stay queued.
+        // Queued callbacks must execute strictly FIFO rather than stacking
+        // multiple entries onto running->invocations before the first runs
+        // (which would run batches LIFO). Only allow interrupts to nest onto an
+        // already-started invocation up to kMaxInvocationDepth.
         constexpr size_t kMaxInvocationDepth = 4u;
         if (!m_pendingInvocations.empty() &&
-            running->invocations.size() < kMaxInvocationDepth)
+            (running->invocations.empty() ||
+             (m_pendingInvocations.front().kind == GuestInvocationKind::Interrupt &&
+              running->topInvocationStarted &&
+              running->invocations.size() < kMaxInvocationDepth)))
         {
             uint32_t stackTop = getRegU32(&m_pendingInvocations.front().context, 29);
             if (stackTop == 0u)
@@ -586,6 +590,7 @@ void EeScheduler::run()
                 m_pendingInvocations.pop_front();
                 SET_GPR_U32(&invocation.context, 29, stackTop);
                 running->invocations.push_back(std::move(invocation));
+                running->topInvocationStarted = false;
                 continue;
             }
         }
@@ -649,10 +654,14 @@ void EeScheduler::run()
         }
 
         const bool wasNormalGuestTurn = running->invocations.empty();
+        if (!wasNormalGuestTurn)
+        {
+            running->topInvocationStarted = true;
+        }
         m_pendingFunction = function;
         m_pendingContext = &context;
         m_pendingInsideInterrupt =
-            !running->invocations.empty() &&
+            !wasNormalGuestTurn &&
             running->invocations.back().kind == GuestInvocationKind::Interrupt;
         enterGuest(*running);
         if (m_fiberException)
@@ -1714,6 +1723,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     }
     invocation.sequence = ++m_invocationSequence;
     owner->invocations.push_back(std::move(invocation));
+    owner->topInvocationStarted = false;
     publishSnapshot();
     g_eeTransferThrowCount.fetch_add(1u, std::memory_order_relaxed);
     throw EeDispatcherTransfer{};
@@ -1739,6 +1749,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
         it->sequence = ++m_invocationSequence;
         owner->invocations.push_back(std::move(*it));
     }
+    owner->topInvocationStarted = false;
     publishSnapshot();
     g_eeTransferThrowCount.fetch_add(1u, std::memory_order_relaxed);
     throw EeDispatcherTransfer{};
