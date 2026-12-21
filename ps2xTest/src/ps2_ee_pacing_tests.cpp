@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "runtime/ee_scheduler.h"
 #include "EeHostPacing.h"
+#include "Stubs/MPEG.h"
 
 #include <algorithm>
 #include <array>
@@ -349,6 +350,79 @@ int main() {
             auto afterSpedUp = EeSchedulerPacingTestAccess::deadlines(fixture.scheduler);
             t.IsTrue(afterSpedUp[1].host == prevStartHost + period,
                      "phase nudge is ignored when host speed is not 1.0");
+        });
+
+        tc.Run("hostPacingNow freezes while paused and sceMpegDemuxPssRing caps bursts and rebases stalls", [](TestCase &t) {
+            Fixture fixture;
+            t.IsTrue(fixture.initialize(), "fixture initializes");
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+
+            const auto t0 = fixture.scheduler.hostPacingNow();
+            fixture.scheduler.setHostPaused(true);
+            fixture.clock.time += 5s;
+            t.IsTrue(fixture.scheduler.hostPacingNow() == t0,
+                     "hostPacingNow should freeze while paused");
+            fixture.scheduler.setHostPaused(false);
+            fixture.clock.time += 20ms;
+            t.IsTrue(fixture.scheduler.hostPacingNow() == t0 + 20ms,
+                     "hostPacingNow should resume without elapsed pause debt");
+
+            uint8_t *rdram = fixture.runtime->memory().getRDRAM();
+            constexpr uint32_t kMpegAddr = 0x00123000u;
+            constexpr uint32_t kRingAddr = 0x00200000u;
+            constexpr uint32_t kRingSize = 0x00020000u;
+            auto encodePts = [](uint8_t *dst, uint64_t pts) {
+                dst[0] = static_cast<uint8_t>(0x21u | (((pts >> 30u) & 0x07u) << 1u));
+                dst[1] = static_cast<uint8_t>((pts >> 22u) & 0xFFu);
+                dst[2] = static_cast<uint8_t>(0x01u | (((pts >> 15u) & 0x7Fu) << 1u));
+                dst[3] = static_cast<uint8_t>((pts >> 7u) & 0xFFu);
+                dst[4] = static_cast<uint8_t>(0x01u | ((pts & 0x7Fu) << 1u));
+            };
+            auto writeAudioPacket = [&](uint32_t offset, uint32_t payloadBytes, uint64_t pts90k) {
+                const uint16_t pktLen = static_cast<uint16_t>(payloadBytes + 8u);
+                uint8_t *p = rdram + kRingAddr + offset;
+                p[0] = 0x00u; p[1] = 0x00u; p[2] = 0x01u; p[3] = 0xBDu;
+                p[4] = static_cast<uint8_t>(pktLen >> 8u);
+                p[5] = static_cast<uint8_t>(pktLen & 0xFFu);
+                p[6] = 0x80u; p[7] = 0x80u; p[8] = 0x05u;
+                encodePts(p + 9, pts90k);
+                p[14] = 0xFFu; p[15] = 0xA0u; p[16] = 0x00u; p[17] = 0x00u;
+                return 6u + pktLen;
+            };
+
+            uint32_t cursor = 0u;
+            uint64_t pts = 0u;
+            for (int i = 0; i < 8; ++i)
+            {
+                cursor += writeAudioPacket(cursor, 4082u, pts);
+                pts += 9000u; // 100 ms steps
+            }
+
+            auto callDemux = [&](uint32_t off, uint32_t avail) {
+                R5900Context ctx{};
+                ctx.r[4] = _mm_set_epi64x(0, kMpegAddr);
+                ctx.r[5] = _mm_set_epi64x(0, kRingAddr + off);
+                ctx.r[6] = _mm_set_epi64x(0, avail);
+                ctx.r[7] = _mm_set_epi64x(0, kRingAddr);
+                std::memcpy(rdram + 16u, &kRingSize, sizeof(kRingSize));
+                ctx.r[29] = _mm_set_epi64x(0, 0u);
+                ps2_stubs::sceMpegDemuxPssRing(rdram, &ctx, fixture.runtime.get());
+                return static_cast<int32_t>(_mm_cvtsi128_si64(ctx.r[2]));
+            };
+
+            const int32_t firstConsumed = callDemux(0u, cursor);
+            t.IsTrue(firstConsumed > 0 && firstConsumed <= 16384,
+                     "sceMpegDemuxPssRing should cap large ring bursts to at most 16 KiB per call");
+
+            const int32_t secondConsumed = callDemux(static_cast<uint32_t>(firstConsumed), cursor - static_cast<uint32_t>(firstConsumed));
+            t.Equals(secondConsumed, 0,
+                     "audio lead past 150 ms should backpressure the next call");
+
+            fixture.clock.time += 500ms;
+            const int32_t afterStallConsumed = callDemux(static_cast<uint32_t>(firstConsumed), cursor - static_cast<uint32_t>(firstConsumed));
+            t.IsTrue(afterStallConsumed == 0,
+                     "500 ms stall rebase should keep audio backpressured instead of bursting past ring");
         });
     });
     return MiniTest::Run();

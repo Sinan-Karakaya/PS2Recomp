@@ -528,8 +528,12 @@ namespace ps2_stubs
         constexpr size_t kMpegTimingScanLimit = 4096u;
         constexpr size_t kMaxDecodedPicturesAhead = 8u;
         // Games size their audio buffers for a demux the IPU pulls along in
-        // real time. DQ8 holds a quarter second and drops what does not fit.
+        // real time. DQ8 holds ~48 KiB (~256 ms) and drops whole odd-byte PES
+        // packets that do not fit, shifting subsequent 16-bit PCM by 1 byte.
         constexpr int64_t kMaxAudioLead90k = 90000 * 3 / 20;
+        constexpr uint32_t kMaxDemuxChunkBytes = 16384u;
+        constexpr auto kAudioDemuxStallThreshold = std::chrono::milliseconds(100);
+        constexpr auto kAudioDemuxStallCarryover = std::chrono::milliseconds(40);
 
         // Lookahead is held as compressed elementary stream, not as decoded
         // pictures: a 512x448 frame costs ~917 KB decoded against ~25 KB on the
@@ -592,6 +596,7 @@ namespace ps2_stubs
             int64_t firstAudioPts90k = -1;
             int64_t lastAudioPts90k = -1;
             std::chrono::steady_clock::time_point firstAudioTime{};
+            std::chrono::steady_clock::time_point lastAudioDemuxTime{};
         };
 
         struct MpegStreamCallbackEvent
@@ -1345,9 +1350,25 @@ namespace ps2_stubs
             }
         }
 
+        void rebaseAudioPacingOnStall(MpegPlaybackState &playback, std::chrono::steady_clock::time_point pacingNow)
+        {
+            if (playback.firstAudioPts90k >= 0 && playback.lastAudioDemuxTime != std::chrono::steady_clock::time_point{})
+            {
+                const auto gap = pacingNow > playback.lastAudioDemuxTime
+                                     ? pacingNow - playback.lastAudioDemuxTime
+                                     : std::chrono::steady_clock::duration::zero();
+                if (gap > kAudioDemuxStallThreshold)
+                {
+                    playback.firstAudioTime += (gap - kAudioDemuxStallCarryover);
+                }
+            }
+            playback.lastAudioDemuxTime = pacingNow;
+        }
+
         void processPssBuffer(uint32_t mpegAddr,
                               MpegPlaybackState &playback,
                               std::vector<MpegStreamCallbackEvent> &callbackEvents,
+                              std::chrono::steady_clock::time_point pacingNow,
                               bool finalChunk = false)
         {
             std::vector<uint8_t> &buffer = playback.pssBuffer;
@@ -1521,7 +1542,8 @@ namespace ps2_stubs
                         if (playback.firstAudioPts90k < 0)
                         {
                             playback.firstAudioPts90k = pes.pts90k;
-                            playback.firstAudioTime = std::chrono::steady_clock::now();
+                            playback.firstAudioTime = pacingNow;
+                            playback.lastAudioDemuxTime = pacingNow;
                         }
                         playback.lastAudioPts90k = pes.pts90k;
                     }
@@ -1553,7 +1575,7 @@ namespace ps2_stubs
         void finishPlaybackStream(uint32_t mpegAddr, MpegPlaybackState &playback)
         {
             std::vector<MpegStreamCallbackEvent> ignoredCallbacks;
-            processPssBuffer(mpegAddr, playback, ignoredCallbacks, true);
+            processPssBuffer(mpegAddr, playback, ignoredCallbacks, std::chrono::steady_clock::now(), true);
             // Everything still buffered has to reach the decoder before the
             // stream can be called ended, or the tail of the movie is dropped.
             decodePendingElementaryStream(playback, true);
@@ -1579,7 +1601,7 @@ namespace ps2_stubs
             }
         }
 
-        bool mpegDemuxBackpressured(const MpegPlaybackState &playback)
+        bool mpegDemuxBackpressured(const MpegPlaybackState &playback, std::chrono::steady_clock::time_point pacingNow)
         {
             // Let EOF finalization drain any tail that is already in the guest
             // ring, otherwise bound decode lead to a handful of pictures.
@@ -1599,12 +1621,14 @@ namespace ps2_stubs
             // and the old limit would fire on a queue that is nearly always
             // empty.
             // Audio goes to the game as it is demuxed, so stay a short lead ahead
-            // of what has played, by real time rather than by the pictures,
-            // which fall behind whenever decoding does.
+            // of what has played against host pacing time (pause/speed/stall-aware)
+            // rather than wall time, to prevent bursting past the fixed ring buffer.
             bool audioAhead = false;
             if (playback.firstAudioPts90k >= 0)
             {
-                const auto elapsed = std::chrono::steady_clock::now() - playback.firstAudioTime;
+                const auto elapsed = pacingNow > playback.firstAudioTime
+                                         ? pacingNow - playback.firstAudioTime
+                                         : std::chrono::steady_clock::duration::zero();
                 const int64_t played = playback.firstAudioPts90k +
                     std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() * 9 / 100;
                 audioAhead = mpegPtsDelta90k(played, playback.lastAudioPts90k) > kMaxAudioLead90k;
@@ -1632,7 +1656,8 @@ namespace ps2_stubs
                             const uint8_t *data,
                             size_t size,
                             uint32_t guestAddr,
-                            std::vector<MpegStreamCallbackEvent> &callbackEvents)
+                            std::vector<MpegStreamCallbackEvent> &callbackEvents,
+                            std::chrono::steady_clock::time_point pacingNow)
         {
             if (!data || size == 0)
             {
@@ -1667,7 +1692,7 @@ namespace ps2_stubs
             {
                 playback.pssGuestAddrs.push_back(guestAddr + static_cast<uint32_t>(i));
             }
-            processPssBuffer(mpegAddr, playback, callbackEvents);
+            processPssBuffer(mpegAddr, playback, callbackEvents, pacingNow);
         }
 
         size_t appendGuestBytes(uint32_t mpegAddr,
@@ -1675,7 +1700,8 @@ namespace ps2_stubs
                                 const uint8_t *rdram,
                                 uint32_t addr,
                                 size_t size,
-                                std::vector<MpegStreamCallbackEvent> &callbackEvents)
+                                std::vector<MpegStreamCallbackEvent> &callbackEvents,
+                                std::chrono::steady_clock::time_point pacingNow)
         {
             size_t copied = 0u;
             while (copied < size)
@@ -1700,7 +1726,8 @@ namespace ps2_stubs
                     src,
                     chunk,
                     curAddr,
-                    callbackEvents);
+                    callbackEvents,
+                    pacingNow);
                 copied += chunk;
             }
             return copied;
@@ -1713,7 +1740,8 @@ namespace ps2_stubs
                                     uint32_t byteCount,
                                     uint32_t ringBaseAddr,
                                     uint32_t ringSize,
-                                    std::vector<MpegStreamCallbackEvent> &callbackEvents)
+                                    std::vector<MpegStreamCallbackEvent> &callbackEvents,
+                                    std::chrono::steady_clock::time_point pacingNow)
         {
             if (byteCount == 0u)
             {
@@ -1734,7 +1762,8 @@ namespace ps2_stubs
                         rdram,
                         dataAddr,
                         first,
-                        callbackEvents);
+                        callbackEvents,
+                        pacingNow);
                     if (copied < first)
                     {
                         return copied;
@@ -1749,13 +1778,14 @@ namespace ps2_stubs
                             rdram,
                             ringBaseAddr,
                             remaining,
-                            callbackEvents);
+                            callbackEvents,
+                            pacingNow);
                     }
                     return copied;
                 }
             }
 
-            return appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents);
+            return appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents, pacingNow);
         }
 
         bool writeMpegCallbackData(uint8_t *rdram, uint32_t addr, const MpegStreamCallbackEvent &event)
@@ -1839,7 +1869,7 @@ namespace ps2_stubs
             // guest code (a test) gets them queued instead.
             EeScheduler &scheduler = runtime->eeScheduler();
             const GuestThread *thread = scheduler.currentThread();
-            const bool inGuest = thread && thread->inGuestCall;
+            const bool inGuest = thread && (thread->inGuestCall || scheduler.isExecutingGuest());
             const uint32_t stackTop = inGuest ? scheduler.invocationStackTop() : 0u;
             std::vector<GuestInvocation> invocations;
             for (const MpegStreamCallbackEvent &event : events)
@@ -2328,14 +2358,16 @@ namespace ps2_stubs
         bool eofChanged = false;
         bool backpressured = false;
         bool decoderFailed = false;
+        const auto pacingNow = runtime ? runtime->eeScheduler().hostPacingNow() : std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            rebaseAudioPacingOnStall(playback, pacingNow);
             decodedBefore = playback.decodedFrames.size();
-            backpressured = mpegDemuxBackpressured(playback);
+            backpressured = mpegDemuxBackpressured(playback, pacingNow);
             if (!backpressured)
             {
-                consumed = appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents);
+                consumed = appendGuestBytes(mpegAddr, playback, rdram, dataAddr, byteCount, callbackEvents, pacingNow);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
                 // Enough to wake a consumer parked in sceMpegGetPicture; it
                 // stops as soon as one picture exists, so the decode rate still
@@ -2429,22 +2461,29 @@ namespace ps2_stubs
         bool eofChanged = false;
         bool backpressured = false;
         bool decoderFailed = false;
+        const auto pacingNow = runtime ? runtime->eeScheduler().hostPacingNow() : std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            rebaseAudioPacingOnStall(playback, pacingNow);
             decodedBefore = playback.decodedFrames.size();
-            backpressured = mpegDemuxBackpressured(playback);
+            backpressured = mpegDemuxBackpressured(playback, pacingNow);
             if (!backpressured)
             {
+                const uint32_t chunkLimit =
+                    (!playback.streamEnded && !mpegSkipMovies())
+                        ? std::min<uint32_t>(availableBytes, kMaxDemuxChunkBytes)
+                        : availableBytes;
                 consumed = appendGuestRingBytes(
                     mpegAddr,
                     playback,
                     rdram,
                     dataAddr,
-                    availableBytes,
+                    chunkLimit,
                     ringBaseAddr,
                     ringSize,
-                    callbackEvents);
+                    callbackEvents,
+                    pacingNow);
                 recordCdStreamBytesDemuxedUnlocked(consumed, completedMpegIds, eofChanged);
                 // Same reason as the non-ring variant: keep a parked
                 // sceMpegGetPicture wakeable without decoding ahead.
