@@ -407,6 +407,9 @@ namespace ps2_stubs
                 setReturnS32(ctx, 0);
                 return;
             }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+            sched->beginHostOperation();
+#endif
         }
         else if (plan.bytes > 0)
         {
@@ -1125,3 +1128,20 @@ namespace ps2_stubs
         g_cdHostReader = std::move(reader);
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+
+namespace ps2_savestate
+{
+    void saveCdState(Writer &writer)
+    {
+        writer.writePod(ps2_stubs::g_cdStreamTiming);
+    }
+
+    bool loadCdState(Reader &reader)
+    {
+        return reader.readPod(ps2_stubs::g_cdStreamTiming);
+    }
+}
+#endif

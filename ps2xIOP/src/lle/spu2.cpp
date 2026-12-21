@@ -313,7 +313,16 @@ namespace ps2x::iop::lle
             for (uint32_t half = 0; half < 2u; ++half)
             {
                 if (!m_host.fetchAutoDma(core, block))
+                {
+                    // Clear any stale samples left in the unfilled half so we
+                    // never replay garbage from an earlier stream.
+                    if (c.inputPrimed)
+                    {
+                        std::memset(&m_ram[base + half * 0x100u], 0, 0x200u);
+                        std::memset(&m_ram[base + 0x200u + half * 0x100u], 0, 0x200u);
+                    }
                     break;
+                }
                 std::memcpy(&m_ram[base + half * 0x100u], block, 0x200u);
                 std::memcpy(&m_ram[base + 0x200u + half * 0x100u], block + 256, 0x200u);
                 c.inputPrimed = true;
@@ -338,6 +347,13 @@ namespace ps2x::iop::lle
                 std::memcpy(&m_ram[base + half], block, 0x200u);
                 std::memcpy(&m_ram[base + 0x200u + half], block + 256, 0x200u);
             }
+            else
+            {
+                // On AutoDMA underrun, silence the consumed half instead of
+                // looping stale PCM data (which sounds like harsh static/buzz).
+                std::memset(&m_ram[base + half], 0, 0x200u);
+                std::memset(&m_ram[base + 0x200u + half], 0, 0x200u);
+            }
         }
     }
 
@@ -354,24 +370,27 @@ namespace ps2x::iop::lle
                 outL = outR = 0;
             return;
         }
-        const uint32_t size = c.effectEnd - c.effectStart + 1u;
-        const auto address = [&](uint32_t offset) {
-            return c.effectStart + (c.reverbPos + offset) % size;
+        const int64_t size = static_cast<int64_t>(c.effectEnd - c.effectStart + 1u);
+        const auto address = [&](int64_t offset) {
+            int64_t wrapped = (static_cast<int64_t>(c.reverbPos) + offset) % size;
+            if (wrapped < 0)
+                wrapped += size;
+            return c.effectStart + static_cast<uint32_t>(wrapped);
         };
-        const auto readAt = [&](uint32_t offset) {
+        const auto readAt = [&](int64_t offset) {
             return static_cast<int32_t>(static_cast<int16_t>(m_ram[address(offset) & kAddressMask]));
         };
-        const auto writeAt = [&](uint32_t offset, int32_t value) {
+        const auto writeAt = [&](int64_t offset, int32_t value) {
             m_ram[address(offset) & kAddressMask] = static_cast<uint16_t>(clamp16(value));
         };
-        const auto reg = [&](int index) { return c.reverbAddress[index]; };
+        const auto reg = [&](int index) { return static_cast<int64_t>(c.reverbAddress[index]); };
         const auto coef = [&](int index) { return static_cast<int32_t>(c.reverbCoefficient[index - kIir]); };
 
         const int32_t lin = scale(inL, coef(kInL));
         const int32_t rin = scale(inR, coef(kInR));
         const int32_t iir = coef(kIir), wall = coef(kWall);
         const auto reflect = [&](int dst, int src, int32_t input) {
-            const int32_t previous = readAt(reg(dst) - 1u);
+            const int32_t previous = readAt(reg(dst) - 1);
             writeAt(reg(dst), scale(input + scale(readAt(reg(src)), wall) - previous, iir) + previous);
         };
         reflect(kLSameDst, kLSameSrc, lin);
@@ -383,8 +402,8 @@ namespace ps2x::iop::lle
                     scale(readAt(reg(kLComb3)), coef(kComb3)) + scale(readAt(reg(kLComb4)), coef(kComb4));
         int32_t r = scale(readAt(reg(kRComb1)), coef(kComb1)) + scale(readAt(reg(kRComb2)), coef(kComb2)) +
                     scale(readAt(reg(kRComb3)), coef(kComb3)) + scale(readAt(reg(kRComb4)), coef(kComb4));
-        const auto allPass = [&](int32_t value, int dst, int size, int coefficient) {
-            const int32_t delayed = readAt(reg(dst) - reg(size));
+        const auto allPass = [&](int32_t value, int dst, int sizeIndex, int coefficient) {
+            const int32_t delayed = readAt(reg(dst) - reg(sizeIndex));
             value = clamp16(value - scale(delayed, coef(coefficient)));
             writeAt(reg(dst), value);
             return clamp16(scale(value, coef(coefficient)) + delayed);
@@ -395,7 +414,7 @@ namespace ps2x::iop::lle
         r = allPass(r, kRApf2, kApf2Size, kApf2);
         c.reverbOutL = outL = l;
         c.reverbOutR = outR = r;
-        c.reverbPos = (c.reverbPos + 1u) % size;
+        c.reverbPos = static_cast<uint32_t>((static_cast<int64_t>(c.reverbPos) + 1) % size);
     }
 
     void Spu2::tick(int16_t &left, int16_t &right)
@@ -657,7 +676,7 @@ namespace ps2x::iop::lle
             break;
         case kAdmas:
             c.admas = value;
-            if ((value & 3u) == 0u)
+            if ((value & (1u << core)) == 0u)
                 c.inputPrimed = false;
             break;
         case kEsaH: high(c.effectStart, value); c.reverbPos = 0; break;
@@ -690,4 +709,46 @@ namespace ps2x::iop::lle
         if (offset < 0x760u)
             writeCore(offset >= 0x400u ? 1 : 0, offset & 0x3FFu, value);
     }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void Spu2::saveState(std::vector<uint8_t> &out) const
+    {
+        const auto appendBytes = [&out](const void *src, size_t n) {
+            const auto *b = static_cast<const uint8_t *>(src);
+            out.insert(out.end(), b, b + n);
+        };
+        const uint32_t ramBytes = static_cast<uint32_t>(m_ram.size() * sizeof(uint16_t));
+        appendBytes(&ramBytes, sizeof(ramBytes));
+        appendBytes(m_ram.data(), ramBytes);
+        appendBytes(m_regs.data(), sizeof(m_regs));
+        appendBytes(m_cores.data(), sizeof(m_cores));
+        appendBytes(&m_irqInfo, sizeof(m_irqInfo));
+        appendBytes(&m_outputPos, sizeof(m_outputPos));
+    }
+
+    bool Spu2::loadState(const uint8_t *data, size_t size)
+    {
+        size_t pos = 0;
+        const auto readBytes = [data, size, &pos](void *dst, size_t n) -> bool {
+            if (n > size - pos)
+                return false;
+            if (n > 0)
+            {
+                std::memcpy(dst, data + pos, n);
+                pos += n;
+            }
+            return true;
+        };
+        uint32_t ramBytes = 0;
+        if (!readBytes(&ramBytes, sizeof(ramBytes)) || ramBytes != m_ram.size() * sizeof(uint16_t))
+            return false;
+        return readBytes(m_ram.data(), ramBytes) &&
+               readBytes(m_regs.data(), sizeof(m_regs)) &&
+               readBytes(m_cores.data(), sizeof(m_cores)) &&
+               readBytes(&m_irqInfo, sizeof(m_irqInfo)) &&
+               readBytes(&m_outputPos, sizeof(m_outputPos)) &&
+               pos == size;
+    }
+#endif
 }
+

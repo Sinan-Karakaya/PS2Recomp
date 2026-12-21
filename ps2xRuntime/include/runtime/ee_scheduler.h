@@ -236,6 +236,14 @@ struct EeKernelSnapshot
     std::vector<EeEventFlagSnapshot> eventFlags;
 };
 
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+namespace ps2_savestate
+{
+    class Writer;
+    class Reader;
+}
+#endif
+
 enum class EeEventType : uint8_t
 {
     Stop,
@@ -297,6 +305,9 @@ public:
     // Host work that completes later (e.g. a disk read) hands its completion
     // here, from any thread. The task then runs on the executor between guest
     // turns.
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void beginHostOperation() noexcept;
+#endif
     void postHostCompletion(std::function<void()> task);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     [[nodiscard]] bool checkpointDueFast(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
@@ -441,6 +452,22 @@ public:
     void setHostSpeed(double speed);
     [[nodiscard]] bool hostPaused() const;
     [[nodiscard]] double hostSpeed() const;
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void setSavestateSafeMode(bool enabled) noexcept { m_savestateSafeMode = enabled; }
+    [[nodiscard]] bool savestateSafeMode() const noexcept { return m_savestateSafeMode; }
+    bool runAtSavestateCheckpoint(std::function<bool()> fn);
+    void queueSavestateCheckpoint(std::function<bool()> fn)
+    {
+        std::lock_guard lock(m_savestateMutex);
+        m_savestateCallback = std::move(fn);
+        m_savestateComplete = false;
+        m_savestateResult = false;
+        m_savestatePending.store(true, std::memory_order_release);
+    }
+    void saveKernelState(ps2_savestate::Writer &writer) const;
+    bool loadKernelState(ps2_savestate::Reader &reader);
+#endif
 
 private:
     friend struct EeSchedulerPacingTestAccess;
@@ -639,4 +666,17 @@ private:
     // Bumped under m_eventMutex on every change, so a waiting executor wakes
     // and measures its deadline against the new clock.
     std::atomic<uint64_t> m_pacingGeneration{0};
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    [[nodiscard]] bool canCheckpointSavestate() const noexcept;
+    void serviceSavestateCheckpoint();
+    std::atomic<uint32_t> m_hostOperations{0};
+    bool m_savestateSafeMode = false;
+    std::atomic<bool> m_savestatePending{false};
+    std::mutex m_savestateMutex;
+    std::condition_variable m_savestateCv;
+    std::function<bool()> m_savestateCallback;
+    bool m_savestateComplete = false;
+    bool m_savestateResult = false;
+#endif
 };

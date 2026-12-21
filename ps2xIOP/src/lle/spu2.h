@@ -42,6 +42,10 @@ namespace ps2x::iop::lle
         void dmaStarted(int core);
 
         uint16_t *ram() { return m_ram.data(); }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        void saveState(std::vector<uint8_t> &out) const;
+        bool loadState(const uint8_t *data, size_t size);
+#endif
 
     private:
         struct Envelope

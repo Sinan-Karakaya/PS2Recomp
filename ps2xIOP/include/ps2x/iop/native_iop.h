@@ -44,7 +44,13 @@ namespace ps2x::iop
 
         // Fill interleaved 48 kHz stereo frames, running the IOP in step.
         void render(int16_t *frames, uint32_t count);
+        // Pause host audio stepping so blocked RPCs do not free-run the IOP.
+        void setPaused(bool paused);
         bool active() const;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        void saveState(std::vector<uint8_t> &out) const;
+        bool loadState(const std::vector<uint8_t> &data);
+#endif
 
     private:
         class Impl;

@@ -26,6 +26,11 @@ namespace ps2x::iop::lle
 
         uint8_t *ram() { return m_ram.data(); }
         const uint8_t *ram() const { return m_ram.data(); }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        uint8_t *scratchpad() { return m_scratchpad.data(); }
+        const uint8_t *scratchpad() const { return m_scratchpad.data(); }
+        static constexpr uint32_t kScratchpadBytes = 1024u;
+#endif
 
         uint32_t fetch(uint32_t address) { return read32(address); }
 

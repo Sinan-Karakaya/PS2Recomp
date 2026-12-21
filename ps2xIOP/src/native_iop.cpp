@@ -50,7 +50,7 @@ namespace ps2x::iop
 
         bool audioRunning() const
         {
-            return rendered && std::chrono::steady_clock::now() - lastRender < std::chrono::milliseconds(250);
+            return rendered && !paused;
         }
 
         IopHost &host;
@@ -60,6 +60,7 @@ namespace ps2x::iop
         std::vector<std::string> modules;
         std::chrono::steady_clock::time_point lastRender{};
         bool rendered = false;
+        bool paused = false;
         bool loaded = false;
     };
 
@@ -147,14 +148,25 @@ namespace ps2x::iop
         m_impl->iop.submit(request);
         m_impl->iop.settle();
         // Most commands finish at once; the rest wait for IOP time to pass.
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (!request->done && std::chrono::steady_clock::now() < deadline)
+        // Do not advance the IOP silently while paused or once audio rendering
+        // has started, or a shader/UI stall will desynchronise AutoDMA and
+        // starve the audio thread.
+        auto remaining = std::chrono::milliseconds(2000);
+        while (!request->done && remaining > std::chrono::milliseconds(0))
         {
+            const auto start = std::chrono::steady_clock::now();
+            if (m_impl->paused)
+            {
+                m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
+                continue;
+            }
             if (m_impl->audioRunning())
                 m_impl->progressed.wait_for(lock, std::chrono::milliseconds(20));
             else
                 m_impl->stepSilently(480u);
             m_impl->iop.settle();
+            remaining -= std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
         }
         if (!request->done)
             m_impl->host.log(LogLevel::Warning, "[iop] RPC to " + std::to_string(sid) + " timed out");
@@ -199,9 +211,45 @@ namespace ps2x::iop
         m_impl->progressed.notify_all();
     }
 
+    void NativeIop::setPaused(bool paused)
+    {
+        {
+            std::lock_guard lock(m_impl->mutex);
+            m_impl->paused = paused;
+        }
+        m_impl->progressed.notify_all();
+    }
+
     bool NativeIop::active() const
     {
         std::lock_guard lock(m_impl->mutex);
         return m_impl->loaded;
     }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void NativeIop::saveState(std::vector<uint8_t> &out) const
+    {
+        std::lock_guard lock(m_impl->mutex);
+        out.clear();
+        const uint8_t loaded = m_impl->loaded ? 1u : 0u;
+        out.push_back(loaded);
+        if (m_impl->loaded)
+        {
+            m_impl->iop.saveState(out);
+        }
+    }
+
+    bool NativeIop::loadState(const std::vector<uint8_t> &data)
+    {
+        std::lock_guard lock(m_impl->mutex);
+        if (data.empty())
+            return false;
+        const bool loaded = data[0] != 0u;
+        m_impl->loaded = loaded;
+        if (!loaded)
+            return data.size() == 1u;
+        return m_impl->iop.loadState(data.data() + 1u, data.size() - 1u);
+    }
+#endif
 }
+

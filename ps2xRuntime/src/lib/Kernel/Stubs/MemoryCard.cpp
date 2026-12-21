@@ -1575,3 +1575,16 @@ namespace ps2_stubs
         setReturnS32(ctx, 1);
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+
+namespace ps2_savestate
+{
+    bool hasOpenMcFiles()
+    {
+        std::lock_guard<std::mutex> lock(ps2_stubs::g_mcStateMutex);
+        return !ps2_stubs::g_mcFiles.empty();
+    }
+}
+#endif

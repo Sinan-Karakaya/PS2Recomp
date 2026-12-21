@@ -3,6 +3,9 @@
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -319,6 +322,9 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
         m_events.clear();
         m_hostTasks.clear();
         m_pendingEventCount.store(0u, std::memory_order_release);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        m_hostOperations.store(0u, std::memory_order_release);
+#endif
         m_deadlines.clear();
         m_pendingInvocations.clear();
     }
@@ -367,6 +373,13 @@ void EeScheduler::run()
 {
     assertExecutor();
     m_running.store(true, std::memory_order_release);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (m_savestateSafeMode && m_savestatePending.load(std::memory_order_acquire) &&
+        canCheckpointSavestate())
+    {
+        serviceSavestateCheckpoint();
+    }
+#endif
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
@@ -381,6 +394,28 @@ void EeScheduler::run()
         {
             break;
         }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        if (m_savestateSafeMode && m_savestatePending.load(std::memory_order_acquire))
+        {
+            if (m_currentThreadId != 0)
+            {
+                if (GuestThread *running = currentThread(); running && !running->resumeCompletion)
+                {
+                    enqueueReady(*running, true);
+                    m_currentThreadId = 0;
+                }
+            }
+            if (m_currentThreadId == 0 && canCheckpointSavestate())
+            {
+                serviceSavestateCheckpoint();
+                if (m_stopRequested.load(std::memory_order_acquire))
+                {
+                    break;
+                }
+            }
+        }
+#endif
 
         if (m_currentThreadId == 0)
         {
@@ -658,6 +693,9 @@ void EeScheduler::requestStop()
         std::lock_guard presentLock(m_presentMutex);
     }
     m_presentCv.notify_all();
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    m_savestateCv.notify_all();
+#endif
 }
 
 namespace
@@ -824,6 +862,13 @@ void EeScheduler::postEvent(EeEvent event)
     }
     m_eventCv.notify_one();
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+void EeScheduler::beginHostOperation() noexcept
+{
+    m_hostOperations.fetch_add(1u, std::memory_order_release);
+}
+#endif
 
 void EeScheduler::postHostCompletion(std::function<void()> task)
 {
@@ -2377,6 +2422,9 @@ void EeScheduler::runPendingGuestCall()
                 m_debugPublishCountdown == 0u ||
                 (m_stopRequested.load(std::memory_order_relaxed) |
                  m_checkpointPending.load(std::memory_order_relaxed)) ||
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                m_savestatePending.load(std::memory_order_relaxed) ||
+#endif
                 m_pendingEventCount.load(std::memory_order_relaxed) != 0u ||
                 m_rescheduleRequested ||
                 m_pendingEeTimerInterrupts != 0u ||
@@ -2442,6 +2490,24 @@ void EeScheduler::runPendingGuestCall()
 
 void EeScheduler::enterGuest(GuestThread &thread)
 {
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    if (m_savestateSafeMode)
+    {
+        assert(m_activeFiber == nullptr && "savestate-safe mode must not use guest fibers");
+        static thread_local uint32_t s_enterGuestSafeBatch = 0u;
+        if ((++s_enterGuestSafeBatch & 63u) == 0u)
+        {
+            g_eeEnterGuestCount.fetch_add(64u, std::memory_order_relaxed);
+        }
+        m_dispatchedThreadId = thread.id;
+        runPendingGuestCall();
+        if (!m_exitedThread.empty())
+        {
+            m_exitedThread = {};
+        }
+        return;
+    }
+#endif
     if (!thread.fiber)
     {
         // Sized for deeply nested guest call chains; mapped lazily, so the
@@ -2840,6 +2906,16 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::HostTask:
     {
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        struct HostOperationGuard
+        {
+            std::atomic<uint32_t> &counter;
+            ~HostOperationGuard()
+            {
+                counter.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        } guard{m_hostOperations};
+#endif
         std::function<void()> task;
         {
             std::lock_guard lock(m_eventMutex);
@@ -2956,7 +3032,11 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
 void EeScheduler::waitForEvent()
 {
     std::unique_lock lock(m_eventMutex);
-    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
+    if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire)
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        || m_savestatePending.load(std::memory_order_acquire)
+#endif
+    )
     {
         return;
     }
@@ -2965,7 +3045,11 @@ void EeScheduler::waitForEvent()
     if (m_deadlines.empty() && !hasTimerDeadline)
     {
         m_eventCv.wait(lock, [this]()
-                       { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
+                       { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire)
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                                || m_savestatePending.load(std::memory_order_acquire)
+#endif
+                         ; });
         return;
     }
 
@@ -2997,7 +3081,11 @@ void EeScheduler::waitForEvent()
 
     const bool signaled = pacingWaitUntil(lock, hostDeadline, [this]()
                                           { return !m_events.empty() ||
-                                                   m_stopRequested.load(std::memory_order_acquire); });
+                                                   m_stopRequested.load(std::memory_order_acquire)
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+                                                   || m_savestatePending.load(std::memory_order_acquire)
+#endif
+                                            ; });
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
@@ -3065,3 +3153,523 @@ void EeScheduler::copyMainContextToRuntime()
         m_runtime.m_cpuContext = main->context;
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+bool EeScheduler::canCheckpointSavestate() const noexcept
+{
+    if (!m_savestateSafeMode || m_currentThreadId != 0 || m_activeFiber != nullptr || m_guestExecuting.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+    // A disk read still in flight will copy into RDRAM and wake fibers when it
+    // lands, so no checkpoint may be taken before then.
+    if (m_hostOperations.load(std::memory_order_acquire) != 0u)
+    {
+        return false;
+    }
+    for (const auto &inv : m_pendingInvocations)
+    {
+        if (inv.onComplete)
+            return false;
+    }
+    for (const auto &[id, th] : m_threads)
+    {
+        (void)id;
+        if (th.inGuestCall || th.resumeCompletion || th.wait.completion)
+            return false;
+        for (const auto &inv : th.invocations)
+        {
+            if (inv.onComplete)
+                return false;
+        }
+    }
+    return true;
+}
+
+void EeScheduler::serviceSavestateCheckpoint()
+{
+    std::function<bool()> cb;
+    {
+        std::lock_guard lock(m_savestateMutex);
+        cb = std::move(m_savestateCallback);
+        m_savestateCallback = {};
+    }
+    const bool ok = cb ? cb() : false;
+    {
+        std::lock_guard lock(m_savestateMutex);
+        m_savestateResult = ok;
+        m_savestateComplete = true;
+        m_savestatePending.store(false, std::memory_order_release);
+    }
+    m_savestateCv.notify_all();
+}
+
+bool EeScheduler::runAtSavestateCheckpoint(std::function<bool()> fn)
+{
+    if (!m_savestateSafeMode)
+    {
+        return false;
+    }
+    if (!m_running.load(std::memory_order_acquire))
+    {
+        if (m_executorThread == std::thread::id{} || std::this_thread::get_id() == m_executorThread)
+        {
+            return fn ? fn() : false;
+        }
+    }
+    if (std::this_thread::get_id() == m_executorThread)
+    {
+        return fn ? fn() : false;
+    }
+    std::unique_lock lock(m_savestateMutex);
+    m_savestateCallback = std::move(fn);
+    m_savestateComplete = false;
+    m_savestateResult = false;
+    m_savestatePending.store(true, std::memory_order_release);
+    m_checkpointPending.store(true, std::memory_order_release);
+    m_eventCv.notify_all();
+    m_savestateCv.wait(lock, [this]() {
+        return m_savestateComplete || m_stopRequested.load(std::memory_order_acquire) ||
+               !m_running.load(std::memory_order_acquire);
+    });
+    return m_savestateComplete ? m_savestateResult : false;
+}
+
+void EeScheduler::saveKernelState(ps2_savestate::Writer &writer) const
+{
+    const auto writeWait = [&writer](const EeWaitState &w) {
+        writer.writePod(w.reason);
+        const uint8_t kind = static_cast<uint8_t>(w.payload.index());
+        writer.writePod(kind);
+        if (const auto *s = std::get_if<EeSemaphoreWait>(&w.payload))
+        {
+            writer.writePod(*s);
+        }
+        else if (const auto *e = std::get_if<EeEventFlagWait>(&w.payload))
+        {
+            writer.writePod(*e);
+        }
+        else if (const auto *v = std::get_if<EeVSyncWait>(&w.payload))
+        {
+            writer.writePod(*v);
+        }
+        else if (const auto *x = std::get_if<EeExternalWait>(&w.payload))
+        {
+            writer.writePod(*x);
+        }
+    };
+    const auto writeInvocations = [&writer](const auto &invs) {
+        writer.writePod(static_cast<uint32_t>(invs.size()));
+        for (const GuestInvocation &inv : invs)
+        {
+            writer.writePod(inv.kind);
+            writer.writePod(inv.sequence);
+            writer.writePod(inv.tag);
+            writer.writePod(inv.context);
+        }
+    };
+
+    writer.writePod(m_nextThreadId);
+    writer.writePod(m_nextInvocationThreadId);
+    writer.writePod(m_nextSemaphoreId);
+    writer.writePod(m_nextEventFlagId);
+    writer.writePod(m_nextAlarmId);
+    writer.writePod(m_nextIntcHandlerId);
+    writer.writePod(m_nextDmacHandlerId);
+    writer.writePod(m_intcHeadOrder);
+    writer.writePod(m_intcTailOrder);
+    writer.writePod(m_dmacHeadOrder);
+    writer.writePod(m_dmacTailOrder);
+    writer.writePod(m_enabledIntcMask);
+    writer.writePod(m_enabledDmacMask);
+    writer.writePod(m_pendingIntcMask);
+    writer.writePod(m_pendingDmacMask);
+    writer.writePod(m_currentThreadId);
+    writer.writePod(m_lastRunThreadId);
+    writer.writeBool(m_rescheduleRequested);
+    writer.writeBool(m_timeSliceExpired);
+    writer.writeBool(m_insideInterrupt);
+    writer.writePod(m_pendingEeTimerInterrupts);
+    writer.writePod(m_eeCycle);
+    writer.writePod(m_sliceEndCycle);
+    writer.writePod(m_eventSequence);
+    writer.writePod(m_invocationSequence);
+    writer.writePod(m_vsyncTick);
+    writer.writePod(m_presentTick.load(std::memory_order_relaxed));
+    writer.writePod(m_pendingPresentTick);
+    writer.writeBool(m_vblankStartNeedsGuestTurn);
+    writer.writePod(m_vsyncFlagAddress);
+    writer.writePod(m_vsyncTickAddress);
+    writer.writePod(m_gsVSyncCallback);
+    writer.writePod(m_gsVSyncCallbackGp);
+    writer.writePod(m_gsVSyncCallbackSp);
+    writer.writePodVector(m_freeInvocationStacks);
+
+    writer.writePod(static_cast<uint32_t>(m_invocationStackTops.size()));
+    for (const auto &[k, v] : m_invocationStackTops)
+    {
+        writer.writePod(k);
+        writer.writePod(v);
+    }
+
+    for (const auto &q : m_readyQueues)
+    {
+        writer.writePod(static_cast<uint32_t>(q.size()));
+        for (int id : q)
+        {
+            writer.writePod(id);
+        }
+    }
+    writer.writePod(m_readyMask);
+
+    writer.writePod(static_cast<uint32_t>(m_threads.size()));
+    for (const auto &[id, th] : m_threads)
+    {
+        writer.writePod(id);
+        writer.writePod(th.context);
+        writer.writePod(th.entry);
+        writer.writePod(th.stack);
+        writer.writePod(th.stackSize);
+        writer.writePod(th.gp);
+        writer.writePod(th.attr);
+        writer.writePod(th.option);
+        writer.writePod(th.arg);
+        writer.writePod(th.initialPriority);
+        writer.writePod(th.currentPriority);
+        writer.writePod(th.status);
+        writer.writePod(th.suspendCount);
+        writer.writePod(th.wakeupCount);
+        writer.writeBool(th.ownsStack);
+        writer.writePod(th.tlsBase);
+        writeWait(th.wait);
+        writeInvocations(th.invocations);
+    }
+
+    writer.writePod(static_cast<uint32_t>(m_semaphores.size()));
+    for (const auto &[id, s] : m_semaphores)
+    {
+        writer.writePod(id);
+        writer.writePod(s.count);
+        writer.writePod(s.maxCount);
+        writer.writePod(s.attr);
+        writer.writePod(s.option);
+        writer.writePod(static_cast<uint32_t>(s.waiters.size()));
+        for (int w : s.waiters)
+            writer.writePod(w);
+    }
+
+    writer.writePod(static_cast<uint32_t>(m_eventFlags.size()));
+    for (const auto &[id, f] : m_eventFlags)
+    {
+        writer.writePod(id);
+        writer.writePod(f.bits);
+        writer.writePod(f.initBits);
+        writer.writePod(f.attr);
+        writer.writePod(f.option);
+        writer.writePod(static_cast<uint32_t>(f.waiters.size()));
+        for (int w : f.waiters)
+            writer.writePod(w);
+    }
+
+    writer.writePod(static_cast<uint32_t>(m_alarms.size()));
+    for (const auto &[id, a] : m_alarms)
+    {
+        writer.writePod(id);
+        writer.writePod(a);
+    }
+
+    const auto writeIrqMap = [&writer](const std::unordered_map<int, EeIrqHandler> &handlers) {
+        writer.writePod(static_cast<uint32_t>(handlers.size()));
+        for (const auto &[id, h] : handlers)
+        {
+            writer.writePod(id);
+            writer.writePod(h);
+        }
+    };
+    writeIrqMap(m_intcHandlers);
+    writeIrqMap(m_dmacHandlers);
+
+    std::lock_guard lock(m_eventMutex);
+    writer.writePod(static_cast<uint32_t>(m_deadlines.size()));
+    for (const auto &d : m_deadlines)
+    {
+        writer.writePod(d.deadlineCycle);
+        writer.writePod(d.event);
+        writer.writePod(d.sequence);
+    }
+    writeInvocations(m_pendingInvocations);
+    writer.writePod(static_cast<uint32_t>(m_events.size()));
+    for (const auto &e : m_events)
+    {
+        writer.writePod(e);
+    }
+}
+
+bool EeScheduler::loadKernelState(ps2_savestate::Reader &reader)
+{
+    const auto readWait = [&reader](EeWaitState &w) -> bool {
+        w = {};
+        uint8_t kind = 0;
+        if (!reader.readPod(w.reason) || !reader.readPod(kind))
+            return false;
+        switch (kind)
+        {
+        case 0:
+            w.payload = std::monostate{};
+            return true;
+        case 1:
+        {
+            EeSemaphoreWait s{};
+            if (!reader.readPod(s))
+                return false;
+            w.payload = s;
+            return true;
+        }
+        case 2:
+        {
+            EeEventFlagWait e{};
+            if (!reader.readPod(e))
+                return false;
+            w.payload = e;
+            return true;
+        }
+        case 3:
+        {
+            EeVSyncWait v{};
+            if (!reader.readPod(v))
+                return false;
+            w.payload = v;
+            return true;
+        }
+        case 4:
+        {
+            EeExternalWait x{};
+            if (!reader.readPod(x))
+                return false;
+            w.payload = x;
+            return true;
+        }
+        default:
+            return false;
+        }
+    };
+    const auto readInvocations = [&reader](auto &invs) -> bool {
+        invs.clear();
+        uint32_t count = 0;
+        if (!reader.readPod(count) || count > 4096u)
+            return false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            GuestInvocation inv{};
+            if (!reader.readPod(inv.kind) || !reader.readPod(inv.sequence) ||
+                !reader.readPod(inv.tag) || !reader.readPod(inv.context))
+                return false;
+            invs.push_back(std::move(inv));
+        }
+        return true;
+    };
+
+    m_exitedThread = {};
+    m_threads.clear();
+    m_threadIndex.fill(nullptr);
+    m_semaphores.clear();
+    m_eventFlags.clear();
+    m_alarms.clear();
+    m_intcHandlers.clear();
+    m_dmacHandlers.clear();
+    m_invocationStackTops.clear();
+    m_freeInvocationStacks.clear();
+    for (auto &q : m_readyQueues)
+        q.clear();
+
+    uint64_t presentTick = 0;
+    if (!reader.readPod(m_nextThreadId) || !reader.readPod(m_nextInvocationThreadId) ||
+        !reader.readPod(m_nextSemaphoreId) || !reader.readPod(m_nextEventFlagId) ||
+        !reader.readPod(m_nextAlarmId) || !reader.readPod(m_nextIntcHandlerId) ||
+        !reader.readPod(m_nextDmacHandlerId) || !reader.readPod(m_intcHeadOrder) ||
+        !reader.readPod(m_intcTailOrder) || !reader.readPod(m_dmacHeadOrder) ||
+        !reader.readPod(m_dmacTailOrder) || !reader.readPod(m_enabledIntcMask) ||
+        !reader.readPod(m_enabledDmacMask) || !reader.readPod(m_pendingIntcMask) ||
+        !reader.readPod(m_pendingDmacMask) || !reader.readPod(m_currentThreadId) ||
+        !reader.readPod(m_lastRunThreadId) || !reader.readBool(m_rescheduleRequested) ||
+        !reader.readBool(m_timeSliceExpired) || !reader.readBool(m_insideInterrupt) ||
+        !reader.readPod(m_pendingEeTimerInterrupts) || !reader.readPod(m_eeCycle) ||
+        !reader.readPod(m_sliceEndCycle) || !reader.readPod(m_eventSequence) ||
+        !reader.readPod(m_invocationSequence) || !reader.readPod(m_vsyncTick) ||
+        !reader.readPod(presentTick) || !reader.readPod(m_pendingPresentTick) ||
+        !reader.readBool(m_vblankStartNeedsGuestTurn) || !reader.readPod(m_vsyncFlagAddress) ||
+        !reader.readPod(m_vsyncTickAddress) || !reader.readPod(m_gsVSyncCallback) ||
+        !reader.readPod(m_gsVSyncCallbackGp) || !reader.readPod(m_gsVSyncCallbackSp) ||
+        !reader.readPodVector(m_freeInvocationStacks))
+    {
+        return false;
+    }
+    m_presentTick.store(presentTick, std::memory_order_release);
+    m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+
+    uint32_t stackTopCount = 0;
+    if (!reader.readPod(stackTopCount) || stackTopCount > 4096u)
+        return false;
+    for (uint32_t i = 0; i < stackTopCount; ++i)
+    {
+        uint64_t k = 0;
+        uint32_t v = 0;
+        if (!reader.readPod(k) || !reader.readPod(v))
+            return false;
+        m_invocationStackTops.emplace(k, v);
+    }
+
+    for (auto &q : m_readyQueues)
+    {
+        uint32_t qCount = 0;
+        if (!reader.readPod(qCount) || qCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < qCount; ++i)
+        {
+            int id = 0;
+            if (!reader.readPod(id))
+                return false;
+            q.push_back(id);
+        }
+    }
+    if (!reader.readPod(m_readyMask))
+        return false;
+
+    uint32_t threadCount = 0;
+    if (!reader.readPod(threadCount) || threadCount > 4096u)
+        return false;
+    for (uint32_t i = 0; i < threadCount; ++i)
+    {
+        int id = 0;
+        if (!reader.readPod(id))
+            return false;
+        GuestThread th{};
+        th.id = id;
+        if (!reader.readPod(th.context) || !reader.readPod(th.entry) ||
+            !reader.readPod(th.stack) || !reader.readPod(th.stackSize) ||
+            !reader.readPod(th.gp) || !reader.readPod(th.attr) ||
+            !reader.readPod(th.option) || !reader.readPod(th.arg) ||
+            !reader.readPod(th.initialPriority) || !reader.readPod(th.currentPriority) ||
+            !reader.readPod(th.status) || !reader.readPod(th.suspendCount) ||
+            !reader.readPod(th.wakeupCount) || !reader.readBool(th.ownsStack) ||
+            !reader.readPod(th.tlsBase) || !readWait(th.wait) || !readInvocations(th.invocations))
+        {
+            return false;
+        }
+        auto &stored = m_threads.emplace(id, std::move(th)).first->second;
+        if (id >= 0 && static_cast<uint32_t>(id) <= kLastThreadId)
+            m_threadIndex[id] = &stored;
+    }
+
+    uint32_t semaCount = 0;
+    if (!reader.readPod(semaCount) || semaCount > 4096u)
+        return false;
+    for (uint32_t i = 0; i < semaCount; ++i)
+    {
+        EeSemaphore s{};
+        uint32_t wCount = 0;
+        if (!reader.readPod(s.id) || !reader.readPod(s.count) ||
+            !reader.readPod(s.maxCount) || !reader.readPod(s.attr) ||
+            !reader.readPod(s.option) || !reader.readPod(wCount) || wCount > 4096u)
+            return false;
+        for (uint32_t j = 0; j < wCount; ++j)
+        {
+            int w = 0;
+            if (!reader.readPod(w))
+                return false;
+            s.waiters.push_back(w);
+        }
+        m_semaphores.emplace(s.id, std::move(s));
+    }
+
+    uint32_t flagCount = 0;
+    if (!reader.readPod(flagCount) || flagCount > 4096u)
+        return false;
+    for (uint32_t i = 0; i < flagCount; ++i)
+    {
+        EeEventFlag f{};
+        uint32_t wCount = 0;
+        if (!reader.readPod(f.id) || !reader.readPod(f.bits) ||
+            !reader.readPod(f.initBits) || !reader.readPod(f.attr) ||
+            !reader.readPod(f.option) || !reader.readPod(wCount) || wCount > 4096u)
+            return false;
+        for (uint32_t j = 0; j < wCount; ++j)
+        {
+            int w = 0;
+            if (!reader.readPod(w))
+                return false;
+            f.waiters.push_back(w);
+        }
+        m_eventFlags.emplace(f.id, std::move(f));
+    }
+
+    uint32_t alarmCount = 0;
+    if (!reader.readPod(alarmCount) || alarmCount > 4096u)
+        return false;
+    for (uint32_t i = 0; i < alarmCount; ++i)
+    {
+        int id = 0;
+        EeAlarm a{};
+        if (!reader.readPod(id) || !reader.readPod(a))
+            return false;
+        m_alarms.emplace(id, a);
+    }
+
+    const auto readIrqMap = [&reader](std::unordered_map<int, EeIrqHandler> &handlers) -> bool {
+        uint32_t count = 0;
+        if (!reader.readPod(count) || count > 4096u)
+            return false;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            int id = 0;
+            EeIrqHandler h{};
+            if (!reader.readPod(id) || !reader.readPod(h))
+                return false;
+            handlers.emplace(id, h);
+        }
+        return true;
+    };
+    if (!readIrqMap(m_intcHandlers) || !readIrqMap(m_dmacHandlers))
+        return false;
+
+    const auto now = pacingNow();
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_deadlines.clear();
+        m_pendingInvocations.clear();
+        m_events.clear();
+
+        uint32_t deadlineCount = 0;
+        if (!reader.readPod(deadlineCount) || deadlineCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < deadlineCount; ++i)
+        {
+            ScheduledEvent ev{};
+            if (!reader.readPod(ev.deadlineCycle) || !reader.readPod(ev.event) || !reader.readPod(ev.sequence))
+                return false;
+            const uint64_t deltaCycles = ev.deadlineCycle > m_eeCycle ? (ev.deadlineCycle - m_eeCycle) : 0u;
+            ev.hostDeadline = now + eeCyclesToHostDuration(deltaCycles);
+            m_deadlines.push_back(ev);
+        }
+        if (!readInvocations(m_pendingInvocations))
+            return false;
+        uint32_t evCount = 0;
+        if (!reader.readPod(evCount) || evCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < evCount; ++i)
+        {
+            EeEvent e{};
+            if (!reader.readPod(e))
+                return false;
+            m_events.push_back(e);
+        }
+        m_pendingEventCount.store(static_cast<uint32_t>(m_events.size()), std::memory_order_release);
+        updateNextDeadline();
+    }
+
+    copyMainContextToRuntime();
+    publishSnapshotNow();
+    m_presentCv.notify_all();
+    return true;
+}
+#endif

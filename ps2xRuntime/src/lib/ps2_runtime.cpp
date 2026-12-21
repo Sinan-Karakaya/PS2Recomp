@@ -16,6 +16,11 @@
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_native_iop.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "ps2_iop_transport.h"
+#include "ps2x/iop/native_iop.h"
+#include "runtime/ps2_savestate_stream.h"
+#endif
 
 #include <iostream>
 #include <fstream>
@@ -3327,3 +3332,192 @@ void PS2Runtime::run()
 
     RUNTIME_LOG("[run] exiting loop");
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+void PS2Runtime::saveRuntimeState(std::vector<uint8_t> &out)
+{
+    ps2_savestate::Writer writer;
+    writer.writePod(m_cpuContext);
+
+    {
+        std::lock_guard<std::mutex> lock(m_eeKernelStateMutex);
+        writer.writePod(static_cast<uint32_t>(m_eeExitHandlers.size()));
+        for (const auto &[thid, handlers] : m_eeExitHandlers)
+        {
+            writer.writePod(thid);
+            writer.writePodVector(handlers);
+        }
+        writer.writePod(static_cast<uint32_t>(m_eeSyscallOverrides.size()));
+        for (const auto &[num, addr] : m_eeSyscallOverrides)
+        {
+            writer.writePod(num);
+            writer.writePod(addr);
+        }
+        writer.writePod(static_cast<uint32_t>(m_eeSyscallMirrorAddresses.size()));
+        for (uint32_t addr : m_eeSyscallMirrorAddresses)
+        {
+            writer.writePod(addr);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+        writer.writePodVector(m_guestHeapBlocks);
+        writer.writePod(m_guestHeapBase);
+        writer.writePod(m_guestHeapEnd);
+        writer.writePod(m_guestHeapLimit);
+        writer.writePod(m_guestHeapCeiling);
+        writer.writePod(m_guestHeapSuggestedBase);
+        writer.writeBool(m_guestHeapConfigured);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+        writer.writePod(m_asyncCallbackStackFloor);
+        writer.writePod(m_asyncCallbackStackTop);
+    }
+
+    writer.writePod(static_cast<uint32_t>(m_loadedModules.size()));
+    for (const LoadedModule &mod : m_loadedModules)
+    {
+        writer.writeString(mod.name);
+        writer.writePod(mod.baseAddress);
+        writer.writePod(static_cast<uint64_t>(mod.size));
+        writer.writeBool(mod.active);
+    }
+
+    m_vu0.saveState(writer);
+    m_vu1.saveState(writer);
+    m_gs.saveState(writer);
+    m_memory.saveState(writer);
+    m_eeScheduler->saveKernelState(writer);
+
+    std::vector<uint8_t> iopBytes;
+    if (ps2x::iop::NativeIop *native = PS2IopTransport::native(this))
+    {
+        native->saveState(iopBytes);
+    }
+    writer.writePodVector(iopBytes);
+    ps2_savestate::saveSifState(writer);
+    ps2_savestate::saveCdState(writer);
+
+    out = writer.take();
+}
+
+bool PS2Runtime::loadRuntimeState(const std::vector<uint8_t> &in)
+{
+    ps2_savestate::Reader reader(in.data(), in.size());
+    if (!reader.readPod(m_cpuContext))
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(m_eeKernelStateMutex);
+        m_eeExitHandlers.clear();
+        uint32_t exitCount = 0;
+        if (!reader.readPod(exitCount) || exitCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < exitCount; ++i)
+        {
+            int thid = 0;
+            std::vector<EeExitHandlerRegistration> handlers;
+            if (!reader.readPod(thid) || !reader.readPodVector(handlers))
+                return false;
+            m_eeExitHandlers.emplace(thid, std::move(handlers));
+        }
+
+        m_eeSyscallOverrides.clear();
+        uint32_t ovCount = 0;
+        if (!reader.readPod(ovCount) || ovCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < ovCount; ++i)
+        {
+            uint32_t num = 0, addr = 0;
+            if (!reader.readPod(num) || !reader.readPod(addr))
+                return false;
+            m_eeSyscallOverrides.emplace(num, addr);
+        }
+
+        m_eeSyscallMirrorAddresses.clear();
+        uint32_t mirrorCount = 0;
+        if (!reader.readPod(mirrorCount) || mirrorCount > 4096u)
+            return false;
+        for (uint32_t i = 0; i < mirrorCount; ++i)
+        {
+            uint32_t addr = 0;
+            if (!reader.readPod(addr))
+                return false;
+            m_eeSyscallMirrorAddresses.insert(addr);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+        if (!reader.readPodVector(m_guestHeapBlocks) ||
+            !reader.readPod(m_guestHeapBase) ||
+            !reader.readPod(m_guestHeapEnd) ||
+            !reader.readPod(m_guestHeapLimit) ||
+            !reader.readPod(m_guestHeapCeiling) ||
+            !reader.readPod(m_guestHeapSuggestedBase) ||
+            !reader.readBool(m_guestHeapConfigured))
+        {
+            return false;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+        if (!reader.readPod(m_asyncCallbackStackFloor) ||
+            !reader.readPod(m_asyncCallbackStackTop))
+        {
+            return false;
+        }
+    }
+
+    m_loadedModules.clear();
+    uint32_t modCount = 0;
+    if (!reader.readPod(modCount) || modCount > 4096u)
+        return false;
+    m_loadedModules.resize(modCount);
+    for (uint32_t i = 0; i < modCount; ++i)
+    {
+        uint64_t sz = 0;
+        if (!reader.readString(m_loadedModules[i].name) ||
+            !reader.readPod(m_loadedModules[i].baseAddress) ||
+            !reader.readPod(sz) ||
+            !reader.readBool(m_loadedModules[i].active))
+        {
+            return false;
+        }
+        m_loadedModules[i].size = static_cast<size_t>(sz);
+    }
+
+    if (!m_vu0.loadState(reader) ||
+        !m_vu1.loadState(reader) ||
+        !m_gs.loadState(reader) ||
+        !m_memory.loadState(reader) ||
+        !m_eeScheduler->loadKernelState(reader))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> iopBytes;
+    if (!reader.readPodVector(iopBytes))
+        return false;
+    if (!iopBytes.empty())
+    {
+        ps2x::iop::NativeIop *native = PS2IopTransport::native(this);
+        if (!native || !native->loadState(iopBytes))
+            return false;
+        // The modules were loaded in the saved session, so nothing else would open the audio stream that renders them.
+        ps2_native_iop::startAudio(*this);
+    }
+
+    if (!ps2_savestate::loadSifState(reader) ||
+        !ps2_savestate::loadCdState(reader))
+    {
+        return false;
+    }
+
+    return reader.ok() && reader.remaining() == 0u;
+}
+#endif

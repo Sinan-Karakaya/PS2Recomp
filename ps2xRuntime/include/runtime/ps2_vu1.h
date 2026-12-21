@@ -6,6 +6,13 @@
 
 class GS;
 class PS2Memory;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+namespace ps2_savestate
+{
+    class Writer;
+    class Reader;
+}
+#endif
 
 namespace ps2_vu_program
 {
@@ -70,6 +77,11 @@ public:
     void setCompiledExecutionEnabled(bool enabled) { m_useCompiledExecution = enabled; }
     uint64_t compiledPairsExecuted() const { return m_compiledPairsExecuted; }
     uint64_t interpretedPairsExecuted() const { return m_interpretedPairsExecuted; }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void saveState(ps2_savestate::Writer &writer) const;
+    bool loadState(ps2_savestate::Reader &reader);
+#endif
 
 private:
     // Whole-program compiled code reads and publishes interpreter state.

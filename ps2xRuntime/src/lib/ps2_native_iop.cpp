@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 
@@ -15,6 +16,9 @@ namespace ps2_native_iop
     {
         // raylib's stream callback carries no user pointer.
         std::atomic<ps2x::iop::NativeIop *> g_source{nullptr};
+        // Short fade-in after resuming from a host pause to avoid a click.
+        std::atomic<uint32_t> g_fadeInRemaining{0u};
+        constexpr uint32_t kFadeInFrames = 64u;
         // The stream starts on the guest's thread while a host menu may set
         // volume or pause from its own.
         std::mutex g_streamMutex;
@@ -25,8 +29,27 @@ namespace ps2_native_iop
 
         void fill(void *buffer, unsigned int frames)
         {
+            auto *out = static_cast<int16_t *>(buffer);
             if (ps2x::iop::NativeIop *source = g_source.load(std::memory_order_acquire))
-                source->render(static_cast<int16_t *>(buffer), frames);
+            {
+                source->render(out, frames);
+                uint32_t fade = g_fadeInRemaining.load(std::memory_order_relaxed);
+                if (fade > 0u)
+                {
+                    const uint32_t count = frames < fade ? frames : fade;
+                    for (uint32_t i = 0u; i < count; ++i)
+                    {
+                        const uint32_t step = (kFadeInFrames - fade) + i + 1u;
+                        out[i * 2u] = static_cast<int16_t>((static_cast<int32_t>(out[i * 2u]) * static_cast<int32_t>(step)) / static_cast<int32_t>(kFadeInFrames));
+                        out[i * 2u + 1u] = static_cast<int16_t>((static_cast<int32_t>(out[i * 2u + 1u]) * static_cast<int32_t>(step)) / static_cast<int32_t>(kFadeInFrames));
+                    }
+                    g_fadeInRemaining.store(fade - count, std::memory_order_relaxed);
+                }
+            }
+            else if (frames > 0u)
+            {
+                std::memset(out, 0, static_cast<size_t>(frames) * 4u);
+            }
             // PS2X_AUDIO_DUMP=file keeps a copy of everything played, as raw
             // 48 kHz stereo s16, to compare against a reference offline.
             static FILE *dump = [] {
@@ -60,13 +83,18 @@ namespace ps2_native_iop
         if (g_paused == paused)
             return;
         g_paused = paused;
+        if (ps2x::iop::NativeIop *source = g_source.load(std::memory_order_acquire))
+            source->setPaused(paused);
 #if !defined(PLATFORM_VITA)
         if (!g_streaming)
             return;
         if (paused)
             PauseAudioStream(g_stream);
         else
+        {
+            g_fadeInRemaining.store(kFadeInFrames, std::memory_order_relaxed);
             ResumeAudioStream(g_stream);
+        }
 #endif
     }
 
@@ -86,6 +114,7 @@ namespace ps2_native_iop
             return;
         }
         g_source.store(native, std::memory_order_release);
+        native->setPaused(g_paused);
         SetAudioStreamCallback(g_stream, &fill);
         SetAudioStreamVolume(g_stream, g_volume);
         PlayAudioStream(g_stream);

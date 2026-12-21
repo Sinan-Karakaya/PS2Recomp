@@ -566,4 +566,306 @@ namespace ps2x::iop::lle
         m_ee.log("[iop] started " + irx.name + " at " + std::to_string(base));
         return module.id;
     }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void Iop::saveState(std::vector<uint8_t> &out) const
+    {
+        const auto appendBytes = [&out](const void *src, size_t n) {
+            if (n == 0)
+                return;
+            const auto *b = static_cast<const uint8_t *>(src);
+            out.insert(out.end(), b, b + n);
+        };
+        const auto writePod = [&appendBytes](const auto &v) { appendBytes(&v, sizeof(v)); };
+        const auto writeStr = [&appendBytes, &writePod](const std::string &s) {
+            const uint32_t len = static_cast<uint32_t>(s.size());
+            writePod(len);
+            appendBytes(s.data(), len);
+        };
+
+        appendBytes(m_bus.ram(), Bus::kRamBytes);
+        appendBytes(m_bus.scratchpad(), Bus::kScratchpadBytes);
+        writePod(m_cpu.cop0Status());
+        writePod(m_cpu.syscallCode());
+        writePod(m_cpu.faultPc());
+
+        std::vector<uint8_t> spuData;
+        m_spu2.saveState(spuData);
+        writePod(static_cast<uint32_t>(spuData.size()));
+        appendBytes(spuData.data(), spuData.size());
+
+        writePod(m_cycle);
+        writePod(m_dma);
+        writePod(m_timers);
+        writePod(m_nextId);
+        writePod(m_current);
+        writePod(m_readySequence);
+        const uint8_t flags = static_cast<uint8_t>((m_reschedule ? 1u : 0u) | (m_inInterrupt ? 2u : 0u));
+        writePod(flags);
+        writePod(m_intrSuspend);
+        writePod(m_ctypeTable);
+        writePod(m_returnTrap);
+        writePod(m_rpcTrap);
+        writePod(m_loaderThread);
+        writePod(m_loaderResult);
+        writePod(m_sifDmaId);
+
+        writePod(static_cast<uint32_t>(m_threads.size()));
+        for (const auto &[id, th] : m_threads)
+        {
+            writePod(id);
+            writePod(th);
+        }
+        writePod(static_cast<uint32_t>(m_semaphores.size()));
+        for (const auto &[id, s] : m_semaphores)
+        {
+            writePod(id);
+            writePod(s);
+        }
+        writePod(static_cast<uint32_t>(m_eventFlags.size()));
+        for (const auto &[id, f] : m_eventFlags)
+        {
+            writePod(id);
+            writePod(f);
+        }
+        writePod(static_cast<uint32_t>(m_mailboxes.size()));
+        for (const auto &[id, mb] : m_mailboxes)
+        {
+            writePod(id);
+            writePod(mb.attr);
+            writePod(mb.option);
+            writePod(static_cast<uint32_t>(mb.messages.size()));
+            for (uint32_t msg : mb.messages)
+                writePod(msg);
+        }
+        writePod(static_cast<uint32_t>(m_alarms.size()));
+        for (const auto &[k, a] : m_alarms)
+        {
+            writePod(k);
+            writePod(a);
+        }
+        writePod(static_cast<uint32_t>(m_interrupts.size()));
+        for (const auto &[k, ir] : m_interrupts)
+        {
+            writePod(k);
+            writePod(ir);
+        }
+        writePod(static_cast<uint32_t>(m_pendingInterrupts.size()));
+        appendBytes(m_pendingInterrupts.data(), m_pendingInterrupts.size() * sizeof(uint32_t));
+        writePod(static_cast<uint32_t>(m_servers.size()));
+        for (const auto &[k, srv] : m_servers)
+        {
+            writePod(k);
+            writePod(srv);
+        }
+        writePod(static_cast<uint32_t>(m_queues.size()));
+        for (const auto &[k, q] : m_queues)
+        {
+            writePod(k);
+            writePod(q);
+        }
+        writePod(static_cast<uint32_t>(m_modules.size()));
+        for (const auto &m : m_modules)
+        {
+            writePod(m.id);
+            writeStr(m.name);
+            writePod(m.base);
+            writePod(m.size);
+        }
+        writePod(static_cast<uint32_t>(m_allocations.size()));
+        for (const auto &[addr, sz] : m_allocations)
+        {
+            writePod(addr);
+            writePod(sz);
+        }
+    }
+
+    bool Iop::loadState(const uint8_t *data, size_t size)
+    {
+        size_t pos = 0;
+        const auto readBytes = [data, size, &pos](void *dst, size_t n) -> bool {
+            if (n > size - pos)
+                return false;
+            if (n > 0)
+            {
+                std::memcpy(dst, data + pos, n);
+                pos += n;
+            }
+            return true;
+        };
+        const auto readPod = [&readBytes](auto &v) -> bool { return readBytes(&v, sizeof(v)); };
+        const auto readStr = [&readBytes, &readPod](std::string &s) -> bool {
+            uint32_t len = 0;
+            if (!readPod(len) || len > 65536u)
+                return false;
+            s.resize(len);
+            return readBytes(s.data(), len);
+        };
+
+        uint32_t cop0 = 0, sysCode = 0, faultPc = 0, spuBytes = 0;
+        if (!readBytes(m_bus.ram(), Bus::kRamBytes) ||
+            !readBytes(m_bus.scratchpad(), Bus::kScratchpadBytes) ||
+            !readPod(cop0) || !readPod(sysCode) || !readPod(faultPc) ||
+            !readPod(spuBytes) || spuBytes > size - pos)
+        {
+            return false;
+        }
+        m_cpu.setCop0Status(cop0);
+        m_cpu.setSyscallCode(sysCode);
+        m_cpu.setFaultPc(faultPc);
+        if (!m_spu2.loadState(data + pos, spuBytes))
+            return false;
+        pos += spuBytes;
+
+        uint8_t flags = 0;
+        if (!readPod(m_cycle) || !readPod(m_dma) || !readPod(m_timers) ||
+            !readPod(m_nextId) || !readPod(m_current) || !readPod(m_readySequence) ||
+            !readPod(flags) || !readPod(m_intrSuspend) || !readPod(m_ctypeTable) ||
+            !readPod(m_returnTrap) || !readPod(m_rpcTrap) || !readPod(m_loaderThread) ||
+            !readPod(m_loaderResult) || !readPod(m_sifDmaId))
+        {
+            return false;
+        }
+        m_reschedule = (flags & 1u) != 0u;
+        m_inInterrupt = (flags & 2u) != 0u;
+
+        m_threads.clear();
+        uint32_t cnt = 0;
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            int32_t id = 0;
+            Thread th{};
+            if (!readPod(id) || !readPod(th))
+                return false;
+            m_threads.emplace(id, th);
+        }
+
+        m_semaphores.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            int32_t id = 0;
+            Semaphore s{};
+            if (!readPod(id) || !readPod(s))
+                return false;
+            m_semaphores.emplace(id, s);
+        }
+
+        m_eventFlags.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            int32_t id = 0;
+            EventFlag f{};
+            if (!readPod(id) || !readPod(f))
+                return false;
+            m_eventFlags.emplace(id, f);
+        }
+
+        m_mailboxes.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            int32_t id = 0;
+            Mailbox mb{};
+            uint32_t mc = 0;
+            if (!readPod(id) || !readPod(mb.attr) || !readPod(mb.option) || !readPod(mc) || mc > 4096u)
+                return false;
+            for (uint32_t j = 0; j < mc; ++j)
+            {
+                uint32_t msg = 0;
+                if (!readPod(msg))
+                    return false;
+                mb.messages.push_back(msg);
+            }
+            m_mailboxes.emplace(id, std::move(mb));
+        }
+
+        m_alarms.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            uint32_t k = 0;
+            Alarm a{};
+            if (!readPod(k) || !readPod(a))
+                return false;
+            m_alarms.emplace(k, a);
+        }
+
+        m_interrupts.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            uint32_t k = 0;
+            Interrupt ir{};
+            if (!readPod(k) || !readPod(ir))
+                return false;
+            m_interrupts.emplace(k, ir);
+        }
+
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        m_pendingInterrupts.resize(cnt);
+        if (!readBytes(m_pendingInterrupts.data(), cnt * sizeof(uint32_t)))
+            return false;
+
+        m_servers.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            uint32_t k = 0;
+            Server srv{};
+            if (!readPod(k) || !readPod(srv))
+                return false;
+            m_servers.emplace(k, srv);
+        }
+
+        m_queues.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            uint32_t k = 0;
+            int32_t q = 0;
+            if (!readPod(k) || !readPod(q))
+                return false;
+            m_queues.emplace(k, q);
+        }
+
+        m_requests.clear();
+        m_active.clear();
+        m_saved.clear();
+
+        m_modules.clear();
+        if (!readPod(cnt) || cnt > 4096u)
+            return false;
+        m_modules.resize(cnt);
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            if (!readPod(m_modules[i].id) || !readStr(m_modules[i].name) ||
+                !readPod(m_modules[i].base) || !readPod(m_modules[i].size))
+                return false;
+        }
+
+        m_allocations.clear();
+        if (!readPod(cnt) || cnt > 65536u)
+            return false;
+        for (uint32_t i = 0; i < cnt; ++i)
+        {
+            uint32_t addr = 0, sz = 0;
+            if (!readPod(addr) || !readPod(sz))
+                return false;
+            m_allocations.emplace(addr, sz);
+        }
+        return pos == size;
+    }
+#endif
 }

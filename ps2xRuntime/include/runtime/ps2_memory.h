@@ -22,6 +22,13 @@
 #endif
 
 class GS;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+namespace ps2_savestate
+{
+    class Writer;
+    class Reader;
+}
+#endif
 
 constexpr uint32_t PS2_RAM_SIZE = 32u * 1024u * 1024u; // 32MB
 constexpr uint32_t PS2_RAM_MASK = PS2_RAM_SIZE - 1u;   // Mask for 32MB alignment
@@ -370,6 +377,10 @@ public:
     uint8_t *getGSVRAM() { return m_gsVRAM; }
     const uint8_t *getGSVRAM() const { return m_gsVRAM; }
     bool hasSeenGifCopy() const { return m_seenGifCopy; }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void saveState(ps2_savestate::Writer &writer) const;
+    bool loadState(ps2_savestate::Reader &reader);
+#endif
     // Main RAM (32MB)
     uint8_t *m_rdram;
 

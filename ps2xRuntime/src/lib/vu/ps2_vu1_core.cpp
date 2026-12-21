@@ -6,6 +6,9 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
 #include "ps2_vu1_capture.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -545,3 +548,70 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                      static_cast<unsigned long long>(m_interpretedPairsExecuted),
                      100.0 * m_compiledPairsExecuted / pairsAfter);
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+void VU1Interpreter::saveState(ps2_savestate::Writer &writer) const
+{
+    writer.writePod(m_state);
+    writer.writePod(m_flagPipeline);
+    writer.writePod(m_fdiv);
+    writer.writePod(m_efu);
+    writer.writePod(m_storePipeline);
+    writer.writePod(m_vfWritePipeline);
+    writer.writePod(m_viWritePipeline);
+    writer.writePod(m_accWritePipeline);
+    writer.writePod(m_activeFlags);
+    writer.writePod(m_activeStores);
+    writer.writePod(m_activeVfWrites);
+    writer.writePod(m_activeViWrites);
+    writer.writePod(m_activeAccWrites);
+    writer.writePod(m_xgkick);
+    writer.writePod(m_vfReady);
+    writer.writePod(m_viReady);
+    writer.writePod(m_accReady);
+    writer.writePod(m_vfLatestWrite);
+    writer.writePod(m_viLatestWrite);
+    writer.writePod(m_accLatestWrite);
+    writer.writePod(m_cycle);
+    writer.writePod(m_nextWriteSequence);
+    writer.writePod(m_efuResourceReady);
+    writer.writePod(m_workingClip);
+    writer.writePod(m_currentUpperInstruction);
+    writer.writePod(m_viBranchBackupValue);
+    writer.writePod(m_viBranchBackupReg);
+    writer.writeBool(m_viBranchBackupValid);
+}
+
+bool VU1Interpreter::loadState(ps2_savestate::Reader &reader)
+{
+    m_decodedCodeCacheValid = false;
+    return reader.readPod(m_state) &&
+           reader.readPod(m_flagPipeline) &&
+           reader.readPod(m_fdiv) &&
+           reader.readPod(m_efu) &&
+           reader.readPod(m_storePipeline) &&
+           reader.readPod(m_vfWritePipeline) &&
+           reader.readPod(m_viWritePipeline) &&
+           reader.readPod(m_accWritePipeline) &&
+           reader.readPod(m_activeFlags) &&
+           reader.readPod(m_activeStores) &&
+           reader.readPod(m_activeVfWrites) &&
+           reader.readPod(m_activeViWrites) &&
+           reader.readPod(m_activeAccWrites) &&
+           reader.readPod(m_xgkick) &&
+           reader.readPod(m_vfReady) &&
+           reader.readPod(m_viReady) &&
+           reader.readPod(m_accReady) &&
+           reader.readPod(m_vfLatestWrite) &&
+           reader.readPod(m_viLatestWrite) &&
+           reader.readPod(m_accLatestWrite) &&
+           reader.readPod(m_cycle) &&
+           reader.readPod(m_nextWriteSequence) &&
+           reader.readPod(m_efuResourceReady) &&
+           reader.readPod(m_workingClip) &&
+           reader.readPod(m_currentUpperInstruction) &&
+           reader.readPod(m_viBranchBackupValue) &&
+           reader.readPod(m_viBranchBackupReg) &&
+           reader.readBool(m_viBranchBackupValid);
+}
+#endif

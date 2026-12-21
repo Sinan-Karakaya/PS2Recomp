@@ -3,6 +3,9 @@
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pad_host.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+#endif
 
 #include <atomic>
 #include <algorithm>
@@ -1980,3 +1983,110 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_hasPreferredDisplaySource = true;
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+void GS::saveState(ps2_savestate::Writer &writer)
+{
+    std::lock_guard backendLock(m_backendLifetimeMutex);
+    std::lock_guard lock(m_stateMutex);
+    std::vector<uint8_t> vramSnapshot;
+    if (m_backend)
+    {
+        m_backend->Flush();
+        m_backend->Sync(GSSyncReason::DebugReadback);
+        m_backend->SnapshotVram(vramSnapshot);
+    }
+    if (!vramSnapshot.empty() && m_localMemoryStorage && vramSnapshot.size() == m_localMemorySize)
+    {
+        std::memcpy(m_localMemoryStorage, vramSnapshot.data(), m_localMemorySize);
+    }
+    writer.writePod(m_localMemorySize);
+    if (m_localMemorySize > 0 && m_localMemoryStorage)
+    {
+        writer.writeBytes(m_localMemoryStorage, m_localMemorySize);
+    }
+    writer.writePod(m_ctx[0]);
+    writer.writePod(m_ctx[1]);
+    writer.writePod(m_prim);
+    writer.writePod(m_primRegister);
+    writer.writePod(m_prmodeRegister);
+    writer.writePod(m_curR);
+    writer.writePod(m_curG);
+    writer.writePod(m_curB);
+    writer.writePod(m_curA);
+    writer.writePod(m_curQ);
+    writer.writePod(m_curS);
+    writer.writePod(m_curT);
+    writer.writePod(m_curU);
+    writer.writePod(m_curV);
+    writer.writePod(m_curFog);
+    writer.writePod(m_fogR);
+    writer.writePod(m_fogG);
+    writer.writePod(m_fogB);
+    writer.writeBool(m_prmodecont);
+    writer.writeBool(m_pabe);
+    writer.writePod(m_scanmsk);
+    writer.writePod(m_dimx);
+    writer.writePod(m_dthe);
+    writer.writePod(m_colclamp);
+    writer.writePod(m_texa);
+    writer.writePod(m_texclut);
+    writer.writePod(m_bitbltbuf);
+    writer.writePod(m_trxpos);
+    writer.writePod(m_trxreg);
+    writer.writePod(m_trxdir);
+    writer.writePod(m_vtxQueue);
+    writer.writePod(m_vtxCount);
+    writer.writePod(m_vtxIndex);
+    writer.writePod(m_lastDisplayBaseBytes);
+    writer.writePod(m_preferredDisplaySourceFrame);
+    writer.writePod(m_preferredDisplayDestFbp);
+    writer.writeBool(m_hasPreferredDisplaySource);
+    writer.writePod(m_nativeImageUploadCount);
+    writer.writePod(m_nativePackedGIFPacketCount);
+}
+
+bool GS::loadState(ps2_savestate::Reader &reader)
+{
+    std::lock_guard backendLock(m_backendLifetimeMutex);
+    std::lock_guard lock(m_stateMutex);
+    uint32_t vramSize = 0;
+    if (!reader.readPod(vramSize) || vramSize != m_localMemorySize)
+        return false;
+    if (vramSize > 0 && (!m_localMemoryStorage || !reader.readBytes(m_localMemoryStorage, vramSize)))
+        return false;
+    if (m_backend)
+    {
+        m_backend->Flush();
+        m_backend->Reset();
+        m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
+    }
+    if (!reader.readPod(m_ctx[0]) || !reader.readPod(m_ctx[1]) ||
+        !reader.readPod(m_prim) || !reader.readPod(m_primRegister) ||
+        !reader.readPod(m_prmodeRegister) ||
+        !reader.readPod(m_curR) || !reader.readPod(m_curG) ||
+        !reader.readPod(m_curB) || !reader.readPod(m_curA) ||
+        !reader.readPod(m_curQ) || !reader.readPod(m_curS) ||
+        !reader.readPod(m_curT) || !reader.readPod(m_curU) ||
+        !reader.readPod(m_curV) || !reader.readPod(m_curFog) ||
+        !reader.readPod(m_fogR) || !reader.readPod(m_fogG) ||
+        !reader.readPod(m_fogB) || !reader.readBool(m_prmodecont) ||
+        !reader.readBool(m_pabe) || !reader.readPod(m_scanmsk) ||
+        !reader.readPod(m_dimx) || !reader.readPod(m_dthe) ||
+        !reader.readPod(m_colclamp) || !reader.readPod(m_texa) ||
+        !reader.readPod(m_texclut) || !reader.readPod(m_bitbltbuf) ||
+        !reader.readPod(m_trxpos) || !reader.readPod(m_trxreg) ||
+        !reader.readPod(m_trxdir) || !reader.readPod(m_vtxQueue) ||
+        !reader.readPod(m_vtxCount) || !reader.readPod(m_vtxIndex) ||
+        !reader.readPod(m_lastDisplayBaseBytes) ||
+        !reader.readPod(m_preferredDisplaySourceFrame) ||
+        !reader.readPod(m_preferredDisplayDestFbp) ||
+        !reader.readBool(m_hasPreferredDisplaySource) ||
+        !reader.readPod(m_nativeImageUploadCount) ||
+        !reader.readPod(m_nativePackedGIFPacketCount))
+    {
+        return false;
+    }
+    return true;
+}
+#endif

@@ -1030,3 +1030,96 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+
+namespace ps2_savestate
+{
+    void saveSifState(Writer &writer)
+    {
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifDmaTransferMutex);
+            writer.writePod(ps2_stubs::g_nextSifDmaTransferId);
+        }
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifCmdStateMutex);
+            writer.writePod(ps2_stubs::g_sifCmdBuffer);
+            writer.writePod(ps2_stubs::g_sifSysCmdBuffer);
+            writer.writeBool(ps2_stubs::g_sifCmdInitialized);
+            const auto writeU32Map = [&writer](const std::unordered_map<uint32_t, uint32_t> &m) {
+                writer.writePod(static_cast<uint32_t>(m.size()));
+                for (const auto &[k, v] : m)
+                {
+                    writer.writePod(k);
+                    writer.writePod(v);
+                }
+            };
+            writeU32Map(ps2_stubs::g_sifRegs);
+            writeU32Map(ps2_stubs::g_sifSregs);
+            writeU32Map(ps2_stubs::g_sifCmdHandlers);
+        }
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifHeapMutex);
+            writer.writePod(static_cast<uint32_t>(ps2_stubs::g_sifHeapAllocations.size()));
+            for (const auto &[k, v] : ps2_stubs::g_sifHeapAllocations)
+            {
+                writer.writePod(k);
+                writer.writePod(v);
+            }
+            writer.writeBytes(ps2_stubs::g_sifHeapStorage.data(), ps2_stubs::g_sifHeapStorage.size());
+        }
+    }
+
+    bool loadSifState(Reader &reader)
+    {
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifDmaTransferMutex);
+            if (!reader.readPod(ps2_stubs::g_nextSifDmaTransferId))
+                return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifCmdStateMutex);
+            if (!reader.readPod(ps2_stubs::g_sifCmdBuffer) ||
+                !reader.readPod(ps2_stubs::g_sifSysCmdBuffer) ||
+                !reader.readBool(ps2_stubs::g_sifCmdInitialized))
+                return false;
+            const auto readU32Map = [&reader](std::unordered_map<uint32_t, uint32_t> &m) -> bool {
+                m.clear();
+                uint32_t count = 0;
+                if (!reader.readPod(count) || count > 65536u)
+                    return false;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t k = 0, v = 0;
+                    if (!reader.readPod(k) || !reader.readPod(v))
+                        return false;
+                    m.emplace(k, v);
+                }
+                return true;
+            };
+            if (!readU32Map(ps2_stubs::g_sifRegs) ||
+                !readU32Map(ps2_stubs::g_sifSregs) ||
+                !readU32Map(ps2_stubs::g_sifCmdHandlers))
+                return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(ps2_stubs::g_sifHeapMutex);
+            ps2_stubs::g_sifHeapAllocations.clear();
+            uint32_t count = 0;
+            if (!reader.readPod(count) || count > 65536u)
+                return false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t k = 0, v = 0;
+                if (!reader.readPod(k) || !reader.readPod(v))
+                    return false;
+                ps2_stubs::g_sifHeapAllocations.emplace(k, v);
+            }
+            if (!reader.readBytes(ps2_stubs::g_sifHeapStorage.data(), ps2_stubs::g_sifHeapStorage.size()))
+                return false;
+        }
+        return true;
+    }
+}
+#endif

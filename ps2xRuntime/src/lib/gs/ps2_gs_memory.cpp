@@ -554,17 +554,49 @@ namespace GSMem
                 const u32 pageLeft = kPageW - xInPage;
                 const u32 segment = rowCount < pageLeft ? rowCount : pageLeft;
                 const u32 pageAddress = page * kPixelsPerPage;
-                for (u32 i = 0u; i < segment; ++i)
+                const bool pageInBounds = ((pageAddress + kPixelsPerPage) >> 1u) <= u32(MEMORY_SIZE);
+                if (pageInBounds && (pixIdx & 1u) == 0u && (segment & 1u) == 0u && block == 0u)
                 {
-                    if ((pixIdx & 1u) == 0u)
-                        curByte = *src++;
-                    const u8 nibble = (pixIdx & 1u) == 0u ? (curByte & 0x0Fu)
-                                                          : static_cast<u8>((curByte >> 4u) & 0x0Fu);
-                    ++pixIdx;
-                    const u32 pixel = pageAddress + row[xInPage + i];
-                    const u32 byteAddress = (pixel >> 1u) & kAddressMask;
-                    const u32 shift = (pixel & 1u) << 2u;
-                    data[byteAddress] = static_cast<u8>((data[byteAddress] & ~(0x0Fu << shift)) | (nibble << shift));
+                    u8* const pageData = data + (pageAddress >> 1u);
+                    const bool oddNibble = (row[0] & 1u) != 0u;
+                    if (!oddNibble)
+                    {
+                        for (u32 i = 0u; i < segment; i += 2u)
+                        {
+                            const u8 b = *src++;
+                            u8& dst0 = pageData[row[xInPage + i] >> 1u];
+                            u8& dst1 = pageData[row[xInPage + i + 1u] >> 1u];
+                            dst0 = static_cast<u8>((dst0 & 0xF0u) | (b & 0x0Fu));
+                            dst1 = static_cast<u8>((dst1 & 0xF0u) | (b >> 4u));
+                        }
+                    }
+                    else
+                    {
+                        for (u32 i = 0u; i < segment; i += 2u)
+                        {
+                            const u8 b = *src++;
+                            u8& dst0 = pageData[row[xInPage + i] >> 1u];
+                            u8& dst1 = pageData[row[xInPage + i + 1u] >> 1u];
+                            dst0 = static_cast<u8>((dst0 & 0x0Fu) | ((b & 0x0Fu) << 4u));
+                            dst1 = static_cast<u8>((dst1 & 0x0Fu) | (b & 0xF0u));
+                        }
+                    }
+                    pixIdx += segment;
+                }
+                else
+                {
+                    for (u32 i = 0u; i < segment; ++i)
+                    {
+                        if ((pixIdx & 1u) == 0u)
+                            curByte = *src++;
+                        const u8 nibble = (pixIdx & 1u) == 0u ? (curByte & 0x0Fu)
+                                                              : static_cast<u8>((curByte >> 4u) & 0x0Fu);
+                        ++pixIdx;
+                        const u32 pixel = pageAddress + row[xInPage + i];
+                        const u32 byteAddress = (pixel >> 1u) & kAddressMask;
+                        const u32 shift = (pixel & 1u) << 2u;
+                        data[byteAddress] = static_cast<u8>((data[byteAddress] & ~(0x0Fu << shift)) | (nibble << shift));
+                    }
                 }
                 xInPage += segment;
                 if (xInPage == kPageW)

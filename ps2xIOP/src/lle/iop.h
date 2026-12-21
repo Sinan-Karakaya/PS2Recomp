@@ -70,6 +70,10 @@ namespace ps2x::iop::lle
         void settle();
         // Advance time by one output sample and produce it.
         void step(int16_t &left, int16_t &right);
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        void saveState(std::vector<uint8_t> &out) const;
+        bool loadState(const uint8_t *data, size_t size);
+#endif
 
         // IoDevice
         uint32_t ioRead(uint32_t physical, unsigned bytes) override;

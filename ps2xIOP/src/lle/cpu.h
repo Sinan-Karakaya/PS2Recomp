@@ -41,6 +41,10 @@ namespace ps2x::iop::lle
         uint32_t faultPc() const noexcept { return m_faultPc; }
         uint32_t cop0Status() const noexcept { return m_status; }
         void setCop0Status(uint32_t status) noexcept { m_status = status; }
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+        void setSyscallCode(uint32_t code) noexcept { m_syscallCode = code; }
+        void setFaultPc(uint32_t pc) noexcept { m_faultPc = pc; }
+#endif
 
     private:
         Bus &m_bus;

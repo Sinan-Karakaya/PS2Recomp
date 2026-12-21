@@ -10,6 +10,14 @@
 
 #include "runtime/gs/gs_backend.h"
 
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+namespace ps2_savestate
+{
+    class Writer;
+    class Reader;
+}
+#endif
+
 struct GSDebugSnapshot
 {
     GSContext ctx[2]{};
@@ -147,6 +155,10 @@ public:
 
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void saveState(ps2_savestate::Writer &writer);
+    bool loadState(ps2_savestate::Reader &reader);
+#endif
 
 private:
     void snapshotVRAM();

@@ -2,6 +2,9 @@
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+#include "runtime/ps2_savestate_stream.h"
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -2639,3 +2642,232 @@ void PS2Memory::clearModifiedFlag(uint32_t address, uint32_t size)
         }
     }
 }
+
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+void PS2Memory::saveState(ps2_savestate::Writer &writer) const
+{
+    writer.writeBytes(m_rdram, PS2_RAM_SIZE);
+    writer.writeBytes(m_scratchpad, PS2_SCRATCHPAD_SIZE);
+    writer.writeBytes(m_vu0Code, PS2_VU0_CODE_SIZE);
+    writer.writeBytes(m_vu0Data, PS2_VU0_DATA_SIZE);
+    writer.writeBytes(m_vu1Code, PS2_VU1_CODE_SIZE);
+    writer.writeBytes(m_vu1Data, PS2_VU1_DATA_SIZE);
+    writer.writeBool(iop_ram != nullptr);
+    if (iop_ram)
+    {
+        writer.writeBytes(iop_ram, 2u * 1024u * 1024u);
+    }
+
+    writer.writePod(gs_regs.pmode);
+    writer.writePod(gs_regs.smode1);
+    writer.writePod(gs_regs.smode2);
+    writer.writePod(gs_regs.srfsh);
+    writer.writePod(gs_regs.synch1);
+    writer.writePod(gs_regs.synch2);
+    writer.writePod(gs_regs.syncv);
+    writer.writePod(gs_regs.dispfb1);
+    writer.writePod(gs_regs.display1);
+    writer.writePod(gs_regs.dispfb2);
+    writer.writePod(gs_regs.display2);
+    writer.writePod(gs_regs.extbuf);
+    writer.writePod(gs_regs.extdata);
+    writer.writePod(gs_regs.extwrite);
+    writer.writePod(gs_regs.bgcolor);
+    writer.writePod(gs_regs.csr.load(std::memory_order_relaxed));
+    writer.writePod(gs_regs.vsyncTick.load(std::memory_order_relaxed));
+    writer.writePod(gs_regs.imr);
+    writer.writePod(gs_regs.busdir);
+    writer.writePod(gs_regs.siglblid);
+    writer.writePod(vif0_regs);
+    writer.writePod(vif1_regs);
+    writer.writePod(dma_regs);
+    writer.writePod(m_eeTimers);
+    writer.writeBool(m_anyEeTimerCued);
+    writer.writeBool(m_seenGifCopy);
+    writer.writeBool(m_path3Masked);
+    writer.writePod(m_vif1PendingPath2ImageQwc);
+    writer.writeBool(m_vif1PendingPath2DirectHl);
+    writer.writePod(m_dmaStartCount.load(std::memory_order_relaxed));
+    writer.writePod(m_gifCopyCount.load(std::memory_order_relaxed));
+    writer.writePod(m_gsWriteCount.load(std::memory_order_relaxed));
+    writer.writePod(m_vifWriteCount.load(std::memory_order_relaxed));
+    writer.writePod(m_pendingVifInterrupts.load(std::memory_order_relaxed));
+
+    writer.writePod(static_cast<uint32_t>(m_ioRegisters.size()));
+    for (const auto &[addr, val] : m_ioRegisters)
+    {
+        writer.writePod(addr);
+        writer.writePod(val);
+    }
+    writer.writePodVector(m_tlbEntries);
+
+    writer.writePod(static_cast<uint32_t>(m_path3MaskedFifo.size()));
+    for (const auto &pkt : m_path3MaskedFifo)
+    {
+        writer.writePodVector(pkt);
+    }
+
+    const auto writeTransfers = [&writer](const std::vector<PendingTransfer> &transfers) {
+        writer.writePod(static_cast<uint32_t>(transfers.size()));
+        for (const auto &t : transfers)
+        {
+            writer.writeBool(t.fromScratchpad);
+            writer.writePod(t.srcAddr);
+            writer.writePod(t.qwc);
+            writer.writePodVector(t.chainData);
+        }
+    };
+    writeTransfers(m_pendingGifTransfers);
+    writeTransfers(m_pendingVif0Transfers);
+    writeTransfers(m_pendingVif1Transfers);
+    writer.writePodVector(m_completedDmacCauses);
+
+    writer.writePod(static_cast<uint32_t>(m_codeRegions.size()));
+    for (const auto &reg : m_codeRegions)
+    {
+        writer.writePod(reg.start);
+        writer.writePod(reg.end);
+        writer.writePod(static_cast<uint32_t>(reg.modified.size()));
+        for (bool b : reg.modified)
+        {
+            writer.writeBool(b);
+        }
+    }
+}
+
+bool PS2Memory::loadState(ps2_savestate::Reader &reader)
+{
+    if (!reader.readBytes(m_rdram, PS2_RAM_SIZE) ||
+        !reader.readBytes(m_scratchpad, PS2_SCRATCHPAD_SIZE) ||
+        !reader.readBytes(m_vu0Code, PS2_VU0_CODE_SIZE) ||
+        !reader.readBytes(m_vu0Data, PS2_VU0_DATA_SIZE) ||
+        !reader.readBytes(m_vu1Code, PS2_VU1_CODE_SIZE) ||
+        !reader.readBytes(m_vu1Data, PS2_VU1_DATA_SIZE))
+    {
+        return false;
+    }
+
+    bool hasIopRam = false;
+    if (!reader.readBool(hasIopRam))
+        return false;
+    if (hasIopRam)
+    {
+        if (!iop_ram)
+            return false;
+        if (!reader.readBytes(iop_ram, 2u * 1024u * 1024u))
+            return false;
+    }
+
+    uint64_t dmaCnt = 0, gifCnt = 0, gsCnt = 0, vifCnt = 0;
+    uint32_t pendingVifIrq = 0;
+    uint64_t gsCsr = 0, gsVsyncTick = 0;
+    if (!reader.readPod(gs_regs.pmode) || !reader.readPod(gs_regs.smode1) ||
+        !reader.readPod(gs_regs.smode2) || !reader.readPod(gs_regs.srfsh) ||
+        !reader.readPod(gs_regs.synch1) || !reader.readPod(gs_regs.synch2) ||
+        !reader.readPod(gs_regs.syncv) || !reader.readPod(gs_regs.dispfb1) ||
+        !reader.readPod(gs_regs.display1) || !reader.readPod(gs_regs.dispfb2) ||
+        !reader.readPod(gs_regs.display2) || !reader.readPod(gs_regs.extbuf) ||
+        !reader.readPod(gs_regs.extdata) || !reader.readPod(gs_regs.extwrite) ||
+        !reader.readPod(gs_regs.bgcolor) || !reader.readPod(gsCsr) ||
+        !reader.readPod(gsVsyncTick) || !reader.readPod(gs_regs.imr) ||
+        !reader.readPod(gs_regs.busdir) || !reader.readPod(gs_regs.siglblid))
+    {
+        return false;
+    }
+    gs_regs.csr.store(gsCsr, std::memory_order_release);
+    gs_regs.vsyncTick.store(gsVsyncTick, std::memory_order_release);
+    if (!reader.readPod(vif0_regs) ||
+        !reader.readPod(vif1_regs) || !reader.readPod(dma_regs) ||
+        !reader.readPod(m_eeTimers) || !reader.readBool(m_anyEeTimerCued) ||
+        !reader.readBool(m_seenGifCopy) || !reader.readBool(m_path3Masked) ||
+        !reader.readPod(m_vif1PendingPath2ImageQwc) || !reader.readBool(m_vif1PendingPath2DirectHl) ||
+        !reader.readPod(dmaCnt) || !reader.readPod(gifCnt) ||
+        !reader.readPod(gsCnt) || !reader.readPod(vifCnt) ||
+        !reader.readPod(pendingVifIrq))
+    {
+        return false;
+    }
+    m_dmaStartCount.store(dmaCnt, std::memory_order_release);
+    m_gifCopyCount.store(gifCnt, std::memory_order_release);
+    m_gsWriteCount.store(gsCnt, std::memory_order_release);
+    m_vifWriteCount.store(vifCnt, std::memory_order_release);
+    m_pendingVifInterrupts.store(pendingVifIrq, std::memory_order_release);
+    refreshEeTimersCued();
+
+    m_ioRegisters.clear();
+    uint32_t ioCount = 0;
+    if (!reader.readPod(ioCount) || ioCount > 65536u)
+        return false;
+    for (uint32_t i = 0; i < ioCount; ++i)
+    {
+        uint32_t addr = 0, val = 0;
+        if (!reader.readPod(addr) || !reader.readPod(val))
+            return false;
+        m_ioRegisters.emplace(addr, val);
+    }
+
+    if (!reader.readPodVector(m_tlbEntries))
+        return false;
+
+    m_path3MaskedFifo.clear();
+    uint32_t fifoCount = 0;
+    if (!reader.readPod(fifoCount) || fifoCount > 65536u)
+        return false;
+    m_path3MaskedFifo.resize(fifoCount);
+    for (uint32_t i = 0; i < fifoCount; ++i)
+    {
+        if (!reader.readPodVector(m_path3MaskedFifo[i]))
+            return false;
+    }
+
+    const auto readTransfers = [&reader](std::vector<PendingTransfer> &transfers) -> bool {
+        transfers.clear();
+        uint32_t count = 0;
+        if (!reader.readPod(count) || count > 65536u)
+            return false;
+        transfers.resize(count);
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (!reader.readBool(transfers[i].fromScratchpad) ||
+                !reader.readPod(transfers[i].srcAddr) ||
+                !reader.readPod(transfers[i].qwc) ||
+                !reader.readPodVector(transfers[i].chainData))
+                return false;
+        }
+        return true;
+    };
+    if (!readTransfers(m_pendingGifTransfers) ||
+        !readTransfers(m_pendingVif0Transfers) ||
+        !readTransfers(m_pendingVif1Transfers) ||
+        !reader.readPodVector(m_completedDmacCauses))
+    {
+        return false;
+    }
+
+    m_codeRegions.clear();
+    uint32_t regCount = 0;
+    if (!reader.readPod(regCount) || regCount > 65536u)
+        return false;
+    m_codeRegions.resize(regCount);
+    for (uint32_t i = 0; i < regCount; ++i)
+    {
+        uint32_t bitCount = 0;
+        if (!reader.readPod(m_codeRegions[i].start) ||
+            !reader.readPod(m_codeRegions[i].end) ||
+            !reader.readPod(bitCount) || bitCount > (1u << 24))
+            return false;
+        m_codeRegions[i].modified.resize(bitCount);
+        for (uint32_t j = 0; j < bitCount; ++j)
+        {
+            bool b = false;
+            if (!reader.readBool(b))
+                return false;
+            m_codeRegions[i].modified[j] = b;
+        }
+    }
+
+    markVU0CodeModified();
+    markVU1CodeModified();
+    return true;
+}
+#endif

@@ -511,6 +511,11 @@ public:
     inline PSPadBackend &padBackend() { return m_padBackend; }
     inline const PSPadBackend &padBackend() const { return m_padBackend; }
 
+#if defined(DQ8_ENABLE_DEBUG_SAVESTATES)
+    void saveRuntimeState(std::vector<uint8_t> &out);
+    bool loadRuntimeState(const std::vector<uint8_t> &in);
+#endif
+
 private:
     struct GuestHeapBlock
     {
